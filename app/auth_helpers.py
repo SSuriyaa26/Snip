@@ -1,0 +1,162 @@
+from fastapi import BackgroundTasks, HTTPException, status
+from sqlalchemy.orm import Session
+
+from . import tokens
+from .email import send_otp_email
+from .models import User
+from .schemas import ResetLinkIn, TokenOut, UserOut
+from .security import create_token, hash_password, password_problems
+
+GENERIC_CODE_SENT = {"message": "If that account exists, a code has been sent."}
+
+STATUS_MAP = {
+    "disabled": "disabled",
+    "invited": "waiting_for_first_sign_in",
+    "invite_revoked": "invite_revoked",
+    "pending": "pending_verification",
+}
+
+BLOCKED_SIGNIN_MESSAGES = {
+    "disabled": "Your account is disabled. Contact your workspace admin.",
+    "pending": "Verify your email before signing in.",
+    "invite_revoked": "Your invite has been revoked. Contact your workspace admin.",
+}
+
+LINK_ERRORS = {
+    "expired": ("has expired.", "Ask your admin to resend a new link."),
+    "revoked": ("has been revoked.", "Ask your admin to resend a new link."),
+    "used": ("has already been used.", "Ask your admin to resend a new link."),
+    "invalid": ("is invalid.", "Ask your admin to resend a new link."),
+}
+
+
+def to_out(user: User) -> UserOut:
+    return UserOut(
+        id=user.id,
+        name=user.name,
+        email=user.email,
+        role=user.role,
+        status=STATUS_MAP.get(user.status, "active"),
+        disabled_reason=user.disabled_reason,
+    )
+
+
+def user_by_email(db: Session, email: str) -> User | None:
+    return db.query(User).filter(User.email == email.lower()).first()
+
+
+def active_user(db: Session, email: str, require_password: bool = True) -> User | None:
+    user = user_by_email(db, email)
+    if user and user.status == "active" and (not require_password or user.password_hash):
+        return user
+    return None
+
+
+def ensure_can_sign_in(user: User) -> None:
+    msg = BLOCKED_SIGNIN_MESSAGES.get(user.status)
+    if msg:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, msg)
+
+
+def issue_session(db: Session, user: User) -> TokenOut:
+    jti = tokens.create_session(db, user)
+    db.commit()
+    return TokenOut(
+        access_token=create_token(user.id, jti=jti),
+        must_change_password=(user.status == "invited"),
+    )
+
+
+def send_otp(
+    db: Session,
+    background: BackgroundTasks,
+    user: User,
+    token_type: str,
+    purpose: str,
+) -> None:
+    code = tokens.create_otp(db, user, token_type)
+    db.commit()
+    background.add_task(send_otp_email, user.email, code, purpose)
+
+
+def verify_otp_or_raise(
+    db: Session,
+    user: User,
+    token_type: str,
+    code: str,
+    error_status: int = 400,
+) -> None:
+    if tokens.verify_otp(db, user, token_type, code.strip()):
+        return
+    db.commit()
+    if tokens.otp_exhausted(db, user, token_type):
+        raise HTTPException(error_status, "Too many failed attempts. Please request a new code.")
+    raise HTTPException(error_status, "Code is incorrect or expired")
+
+
+def check_passwords_match(new_password: str, confirm_password: str) -> None:
+    if new_password != confirm_password:
+        raise HTTPException(400, "Passwords do not match")
+
+
+def validate_password(new_password: str, name: str, email: str) -> None:
+    problems = password_problems(new_password, name, email)
+    if problems:
+        raise HTTPException(422, {"password_problems": problems})
+
+
+def apply_new_password(db: Session, user: User, new_password: str) -> None:
+    user.password_hash = hash_password(new_password)
+    if user.status == "invited":
+        tokens.revoke_live(db, user, "invite_link")
+        user.status = "active"
+    tokens.revoke_live(db, user, "session")
+
+
+def _raise_link_error(status_code: int, reason: str, message: str, action: str) -> None:
+    raise HTTPException(status_code, {"reason": reason, "message": message, "action": action})
+
+
+def get_link_target(
+    db: Session,
+    token_type: str,
+    raw_token: str,
+    label: str,
+    require_status: str | None = None,
+    invalid_status: int = 400,
+):
+    row, reason = tokens.inspect_link(db, token_type, raw_token)
+    user = db.get(User, row.user_id) if row else None
+    if user is not None and user.status == "disabled":
+        _raise_link_error(
+            status.HTTP_403_FORBIDDEN,
+            "disabled",
+            "Your account is disabled.",
+            "Ask your admin to enable your account and resend a new link.",
+        )
+    if reason is not None:
+        desc, action = LINK_ERRORS[reason]
+        _raise_link_error(invalid_status, reason, f"{label} {desc}", action)
+    if user is None:
+        _raise_link_error(invalid_status, "invalid", f"{label} is invalid.", LINK_ERRORS["invalid"][1])
+    ensure_can_sign_in(user)
+    if require_status and user.status != require_status:
+        fallback = "used" if user.status == "active" else "invalid"
+        desc, action = LINK_ERRORS[fallback]
+        _raise_link_error(invalid_status, fallback, f"{label} {desc}", action)
+    return row, user
+
+
+def consume_password_link(
+    db: Session,
+    token_type: str,
+    data: ResetLinkIn,
+    label: str,
+    require_status: str | None = None,
+) -> User:
+    check_passwords_match(data.new_password, data.confirm_password)
+    row, user = get_link_target(db, token_type, data.token, label, require_status=require_status)
+    validate_password(data.new_password, user.name, user.email)
+    tokens.consume_link(row)
+    apply_new_password(db, user, data.new_password)
+    return user
