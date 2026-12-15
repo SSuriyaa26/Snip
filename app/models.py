@@ -1,4 +1,4 @@
-from sqlalchemy import JSON, Column, DateTime, ForeignKey, Integer, String, UniqueConstraint, func
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, UniqueConstraint, func
 
 from .database import Base
 
@@ -98,5 +98,19 @@ class Link(Base):
     name = Column(String(120), nullable=True)
     destination_url = Column(String, nullable=False)
     title = Column(String(200), nullable=True)
-    tags = Column(JSON, default=list, nullable=False)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+
+class LinkShare(Base):
+    __tablename__ = "link_shares"
+    __table_args__ = (
+        UniqueConstraint("link_id", "user_id", name="uq_link_share_user"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    link_id = Column(Integer, ForeignKey("links.id"), index=True, nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)

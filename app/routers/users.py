@@ -5,10 +5,10 @@ from .. import tokens
 from ..auth_helpers import to_out
 from ..config import settings
 from ..database import get_db
-from ..deps import require_admin_or_coordinator
+from ..deps import get_active_user, require_admin_or_coordinator
 from ..email import send_invite_link_email, send_reset_link_email, send_temp_password_email
 from ..models import Tenant, User
-from ..schemas import DisableIn, UserCreateIn, UserOut, UserPageOut, UserWithTempPasswordOut
+from ..schemas import DisableIn, Role, UserCreateIn, UserOut, UserPageOut, UserWithTempPasswordOut
 from ..security import generate_temp_password, hash_password
 
 router = APIRouter(prefix="/users", tags=["users"])
@@ -31,13 +31,6 @@ def get_target(db: Session, actor: User, user_id: int) -> User:
     return target
 
 
-def issue_temp_password(target: User) -> str:
-    temp = generate_temp_password()
-    target.password_hash = hash_password(temp)
-    target.status = "invited"
-    return temp
-
-
 def _start_invite(
     db: Session,
     background: BackgroundTasks,
@@ -48,13 +41,16 @@ def _start_invite(
     include_link: bool = True,
 ) -> UserWithTempPasswordOut:
     tenant = tenant or db.get(Tenant, actor.tenant_id)
-    temp = issue_temp_password(target)
+    temp = generate_temp_password()
+    target.password_hash = hash_password(temp)
+    target.status = "invited"
+    db.commit()
+    db.refresh(target)
     invite_url = None
     if include_link:
-        db.flush()
         raw = tokens.create_link(db, target, "invite_link", minutes=tokens.INVITE_LINK_MINUTES)
+        db.commit()
         invite_url = f"{settings.base_url.rstrip('/')}/auth/invite/accept?token={raw}"
-    db.commit()
     background.add_task(
         send_temp_password_email, target.email, target.name, actor.name, tenant.name, temp, invite_url
     )
@@ -100,10 +96,15 @@ def _send_user_link(
 def list_users(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    actor: User = Depends(require_admin_or_coordinator),
+    role: Role | None = None,
+    actor: User = Depends(get_active_user),
     db: Session = Depends(get_db),
 ):
+    if actor.role not in ("admin", "coordinator") and (actor.role != "member" or role != "viewer"):
+        raise HTTPException(403, "Admins and coordinators only")
     query = db.query(User).filter(User.tenant_id == actor.tenant_id)
+    if role is not None:
+        query = query.filter(User.role == role)
     total = query.count()
     users = query.order_by(User.id).offset((page - 1) * page_size).limit(page_size).all()
     return UserPageOut(

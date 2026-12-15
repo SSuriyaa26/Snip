@@ -25,6 +25,7 @@ BLOCKED_SIGNIN_MESSAGES = {
 LINK_ERRORS = {
     "expired": ("has expired.", "Ask your admin to resend a new link."),
     "revoked": ("has been revoked.", "Ask your admin to resend a new link."),
+    "replaced": ("was already replaced.", "Open the latest email or ask your admin to resend a new link."),
     "used": ("has already been used.", "Ask your admin to resend a new link."),
     "invalid": ("is invalid.", "Ask your admin to resend a new link."),
 }
@@ -59,10 +60,9 @@ def ensure_can_sign_in(user: User) -> None:
 
 
 def issue_session(db: Session, user: User) -> TokenOut:
-    jti = tokens.create_session(db, user)
     db.commit()
     return TokenOut(
-        access_token=create_token(user.id, jti=jti),
+        access_token=create_token(user.id),
         must_change_password=(user.status == "invited"),
     )
 
@@ -110,7 +110,6 @@ def apply_new_password(db: Session, user: User, new_password: str) -> None:
     if user.status == "invited":
         tokens.revoke_live(db, user, "invite_link")
         user.status = "active"
-    tokens.revoke_live(db, user, "session")
 
 
 def _raise_link_error(status_code: int, reason: str, message: str, action: str) -> None:

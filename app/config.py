@@ -1,7 +1,4 @@
-from pathlib import Path
-
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
 
 class Settings(BaseSettings):
     database_url: str
@@ -9,6 +6,14 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     token_minutes: int = 60
     base_url: str = "http://127.0.0.1:8000"
+    # Comes from SHORT_BASE_URL in .env (put your laptop IP here to test QR on your phone)
+    short_base_url: str = "https://snip.to"
+
+    minio_endpoint: str = "localhost:9000"
+    minio_access_key: str = "minioadmin"
+    minio_secret_key: str = "minioadmin"
+    minio_bucket: str = "snip-qr"
+    minio_secure: bool = False
 
     smtp_host: str = "localhost"
     smtp_port: int = 1025
@@ -18,9 +23,6 @@ class Settings(BaseSettings):
     google_client_secret: str = ""
     google_redirect_uri: str = "http://127.0.0.1:8000/auth/google/callback"
 
-    model_config = SettingsConfigDict(
-        env_file=Path(__file__).resolve().parent.parent / ".env",
-    )
-
+    model_config = SettingsConfigDict(env_file=".env")
 
 settings = Settings()

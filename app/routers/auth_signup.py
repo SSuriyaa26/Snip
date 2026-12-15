@@ -13,7 +13,7 @@ from ..auth_helpers import (
 from ..database import get_db
 from ..models import Tenant, User
 from ..schemas import CodeIn, EmailIn, SignupIn, SignupOut, TokenOut
-from ..security import PERSONAL_DOMAINS, hash_password
+from ..security import hash_password, tenant_domain_for_email
 
 router = APIRouter()
 
@@ -24,20 +24,21 @@ def signup(data: SignupIn, background: BackgroundTasks, db: Session = Depends(ge
         raise HTTPException(400, "You must accept the Terms of Service")
 
     email = data.email.lower()
-    domain = email.split("@")[1]
-    if domain in PERSONAL_DOMAINS:
+    tenant_domain = tenant_domain_for_email(email)
+    if tenant_domain is None:
         raise HTTPException(400, "Personal email domains are not allowed")
 
-    if db.query(Tenant).filter(Tenant.domain == domain).first():
-        raise HTTPException(409, "A workspace already exists for this domain")
     if user_by_email(db, email):
         raise HTTPException(409, "This email is already registered")
+    if db.query(Tenant).filter(Tenant.domain == tenant_domain).first():
+        raise HTTPException(409, "A company already exists for this domain. Ask your admin to invite you.")
 
     validate_password(data.password, data.name, email)
 
-    tenant = Tenant(name=data.workspace_name, domain=domain)
+    tenant = Tenant(name=data.company_name, domain=tenant_domain)
     db.add(tenant)
-    db.flush()
+    db.commit()
+    db.refresh(tenant)
     admin = User(
         tenant_id=tenant.id,
         name=data.name,
@@ -47,7 +48,8 @@ def signup(data: SignupIn, background: BackgroundTasks, db: Session = Depends(ge
         password_hash=hash_password(data.password),
     )
     db.add(admin)
-    db.flush()
+    db.commit()
+    db.refresh(admin)
     send_otp(db, background, admin, "signup_otp", "Verify your Snip admin account")
     return SignupOut(email=admin.email)
 

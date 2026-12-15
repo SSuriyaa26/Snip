@@ -1,31 +1,25 @@
-from fastapi import Depends, HTTPException, status
-from fastapi.security import OAuth2PasswordBearer
+from fastapi import Depends, Header, HTTPException, status
 from sqlalchemy.orm import Session
 
-from . import tokens
+from .auth_helpers import BLOCKED_SIGNIN_MESSAGES
 from .database import get_db
 from .models import User
-from .security import decode_session_token
-
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
+from .security import decode_token
 
 
 def get_current_user(
-    token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)
+    authorization: str | None = Header(default=None), db: Session = Depends(get_db)
 ) -> User:
-    parsed = decode_session_token(token)
-    if parsed is None:
+    scheme, _, token = (authorization or "").partition(" ")
+    token = token.strip()
+    user_id = decode_token(token) if scheme.lower() == "bearer" and token else None
+    if user_id is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token")
-    user_id, jti = parsed
     user = db.get(User, user_id)
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token")
-    if user.status == "disabled":
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Your account is disabled")
-    if user.status == "invite_revoked":
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Your invite has been revoked")
-    if not tokens.is_session_active(db, user.id, jti):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token")
+    if user.status in ("disabled", "invite_revoked"):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, BLOCKED_SIGNIN_MESSAGES[user.status])
     return user
 
 

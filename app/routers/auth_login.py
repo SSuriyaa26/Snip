@@ -23,10 +23,7 @@ router = APIRouter()
 
 
 @router.post("/login", response_model=TokenOut)
-def login(
-    form: OAuth2PasswordRequestForm = Depends(),
-    db: Session = Depends(get_db),
-):
+def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
     user = user_by_email(db, form.username)
     if user is None or not user.password_hash or not verify_password(form.password, user.password_hash):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Email or password is incorrect")
@@ -83,3 +80,8 @@ def verify_magic_link_post(data: MagicLinkVerifyIn, db: Session = Depends(get_db
 @router.get("/magic-link/verify", response_model=TokenOut)
 def verify_magic_link_get(token: str, db: Session = Depends(get_db)):
     return _verify_magic_link(db, token)
+
+
+@router.post("/signout")
+def signout():
+    return {"message": "Signed out."}

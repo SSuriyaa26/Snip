@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 Role = Literal["admin", "coordinator", "member", "viewer"]
 NewUserRole = Literal["coordinator", "member", "viewer"]
@@ -12,7 +12,7 @@ NewUserRole = Literal["coordinator", "member", "viewer"]
 class SignupIn(BaseModel):
     name: str = Field(min_length=1)
     email: EmailStr
-    workspace_name: str = Field(min_length=1)
+    company_name: str = Field(min_length=1)
     password: str
     accept_terms: bool
 
@@ -101,14 +101,22 @@ class WorkspaceCreateIn(BaseModel):
 
 
 class WorkspaceMembersIn(BaseModel):
-    user_ids: list[int] = Field(min_length=1)
+    user_ids: list[int] = Field(default_factory=list)
+    email: EmailStr | None = None
+
+    @model_validator(mode="after")
+    def require_target(self):
+        if not self.user_ids and self.email is None:
+            raise ValueError("Provide user_ids or email")
+        return self
 
 
 class WorkspaceOut(BaseModel):
     id: int
     name: str
     description: str
-    link_count: int
+    link_count: int = 0
+    member_count: int = 0
     role: Role
 
 
@@ -120,23 +128,26 @@ LINK_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 RESERVED_LINK_NAMES = {"auth", "users", "workspaces", "links", "docs", "redoc", "openapi.json"}
 
 
+def _validate_http_url(value: str) -> str:
+    url = value.strip()
+    if not url or any(c.isspace() for c in url):
+        raise ValueError("Invalid destination URL")
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError("Destination URL must use http or https with a valid host")
+    return url
+
+
 class LinkCreateIn(BaseModel):
     destination_url: str
     workspace_id: int
     name: str | None = Field(default=None, max_length=120)
     title: str | None = Field(default=None, max_length=200)
-    tags: list[str] = Field(default_factory=list)
 
     @field_validator("destination_url")
     @classmethod
     def validate_destination_url(cls, value: str) -> str:
-        url = value.strip()
-        if not url or any(c.isspace() for c in url):
-            raise ValueError("Invalid destination URL")
-        parsed = urlsplit(url)
-        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
-            raise ValueError("Destination URL must use http or https with a valid host")
-        return url
+        return _validate_http_url(value)
 
     @field_validator("name")
     @classmethod
@@ -152,20 +163,43 @@ class LinkCreateIn(BaseModel):
             raise ValueError("This link name is reserved")
         return cleaned
 
-    @field_validator("tags")
+
+class LinkUpdateIn(BaseModel):
+    destination_url: str | None = None
+    title: str | None = Field(default=None, max_length=200)
+
+    @field_validator("destination_url")
     @classmethod
-    def clean_tags(cls, values: list[str]) -> list[str]:
-        return list(dict.fromkeys(v.strip() for v in values if v and v.strip()))
+    def validate_destination_url(cls, value: str | None) -> str | None:
+        return _validate_http_url(value) if value is not None else None
+
+
+class LinkShareIn(BaseModel):
+    user_id: int
+    expires_at: datetime | None = None
+
+
+class LinkShareOut(BaseModel):
+    user_id: int
+    name: str
+    email: str
+    expires_at: datetime | None = None
 
 
 class LinkOut(BaseModel):
     id: int
     workspace_id: int
+    workspace_name: str = ""
     code: str
     name: str | None = None
     short_url: str
     destination_url: str
     title: str | None = None
-    tags: list[str]
-    created_by: int
+    owner_id: int
+    owner: str = ""
+    owner_status: str = "active"
+    deleted_at: datetime | None = None
+    days_left: int | None = None
+    expires_at: datetime | None = None
     created_at: datetime
+    updated_at: datetime

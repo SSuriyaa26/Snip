@@ -115,6 +115,12 @@ def inspect_link(db, type: str, raw: str) -> tuple[AuthToken | None, str | None]
     if row.used_at is not None:
         return row, "used"
     if row.revoked_at is not None:
+        if db.query(AuthToken.id).filter(
+            AuthToken.user_id == row.user_id,
+            AuthToken.type == type,
+            AuthToken.id > row.id,
+        ).first() is not None:
+            return row, "replaced"
         return row, "revoked"
     if _as_utc(row.expires_at) < _now():
         return row, "expired"
@@ -123,12 +129,3 @@ def inspect_link(db, type: str, raw: str) -> tuple[AuthToken | None, str | None]
 
 def consume_link(row: AuthToken) -> None:
     row.used_at = _now()
-
-
-def create_session(db, user, minutes: int = settings.token_minutes) -> str:
-    return create_link(db, user, "session", minutes=minutes, revoke_existing=False)
-
-
-def is_session_active(db, user_id: int, jti: str) -> bool:
-    row, reason = inspect_link(db, "session", jti)
-    return reason is None and row is not None and row.user_id == user_id
