@@ -2,6 +2,7 @@ import base64
 import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from urllib.parse import urlencode
 
 import jwt
@@ -15,13 +16,17 @@ from .models import OAuthState
 DISCOVERY_URL = "https://accounts.google.com/.well-known/openid-configuration"
 VALID_ISSUERS = {"https://accounts.google.com", "accounts.google.com"}
 
-discovery_response = requests.get(DISCOVERY_URL, timeout=10)
-discovery_response.raise_for_status()
-oidc = discovery_response.json()
-jwks_client = jwt.PyJWKClient(oidc["jwks_uri"])
+
+@lru_cache(maxsize=1)
+def oidc_config() -> tuple[dict, jwt.PyJWKClient]:
+    discovery_response = requests.get(DISCOVERY_URL, timeout=10)
+    discovery_response.raise_for_status()
+    config = discovery_response.json()
+    return config, jwt.PyJWKClient(config["jwks_uri"])
 
 
 def start_login(db: Session) -> str:
+    oidc, _ = oidc_config()
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(64)
@@ -51,6 +56,7 @@ def start_login(db: Session) -> str:
 
 
 def verify_callback(db: Session, code: str, state: str) -> dict:
+    oidc, jwks_client = oidc_config()
     now = datetime.now(timezone.utc)
     state_hash = hashlib.sha256(state.encode()).hexdigest()
     row = db.query(OAuthState).filter(

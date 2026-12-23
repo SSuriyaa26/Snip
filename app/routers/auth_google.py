@@ -17,7 +17,7 @@ from ..security import tenant_domain_for_email
 router = APIRouter()
 
 
-def _finish_google_login(db: Session, sub: str, profile: dict, request: Request | None = None):
+def finish_google_login(db: Session, sub: str, profile: dict, request: Request | None = None):
     email = profile["email"].lower()
     name = profile.get("name") or email.split("@")[0]
     is_html = bool(request and "text/html" in (request.headers.get("accept") or ""))
@@ -38,12 +38,10 @@ def _finish_google_login(db: Session, sub: str, profile: dict, request: Request 
                 raise HTTPException(403, "Ask your workspace admin to invite you")
             tenant = Tenant(name=name if "@" in domain else domain, domain=domain)
             db.add(tenant)
-            db.commit()
-            db.refresh(tenant)
+            db.flush()
             user = User(tenant_id=tenant.id, name=name, email=email, role="admin", status="active")
             db.add(user)
-            db.commit()
-            db.refresh(user)
+            db.flush()
 
         if user.status in ("disabled", "invite_revoked"):
             ensure_can_sign_in(user)
@@ -58,6 +56,7 @@ def _finish_google_login(db: Session, sub: str, profile: dict, request: Request 
 
         tok = issue_session(db, user)
     except HTTPException as exc:
+        db.rollback()
         if is_html:
             return RedirectResponse(
                 url=f"{settings.base_url.rstrip('/')}/signin?error={quote(str(exc.detail))}",
@@ -95,7 +94,7 @@ def google_callback(
         data = oidc.verify_callback(db, code, state)
         sub = data["sub"]
 
-    return _finish_google_login(db, sub, data, request)
+    return finish_google_login(db, sub, data, request)
 
 
 @router.get("/google-oauth2/login")
@@ -114,4 +113,4 @@ def google_oauth2_callback(
     if error or not code or not state:
         raise HTTPException(400, error or "Missing code or state")
     profile = oauth2.verify_callback(db, code, state)
-    return _finish_google_login(db, profile["id"], profile, request)
+    return finish_google_login(db, profile["id"], profile, request)

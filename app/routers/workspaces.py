@@ -1,17 +1,24 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..auth_helpers import to_out
-from ..database import get_db
+from ..database import get_db, paginate
 from ..deps import get_active_user, require_admin_or_coordinator
 from ..models import Link, User, Workspace, WorkspaceMember
-from ..schemas import UserOut, WorkspaceCreateIn, WorkspaceDetailOut, WorkspaceMembersIn, WorkspaceOut
+from ..schemas import (
+    PageOut,
+    UserOut,
+    WorkspaceCreateIn,
+    WorkspaceDetailOut,
+    WorkspaceMembersIn,
+    WorkspaceOut,
+)
 
 router = APIRouter(prefix="/workspaces", tags=["workspaces"])
 
 
-def _get_workspace(db: Session, tenant_id: int, workspace_id: int) -> Workspace:
+def get_tenant_workspace(db: Session, tenant_id: int, workspace_id: int) -> Workspace:
     workspace = db.get(Workspace, workspace_id)
     if workspace is None or workspace.tenant_id != tenant_id:
         raise HTTPException(404, "Workspace not found")
@@ -34,7 +41,7 @@ def get_accessible_workspace(db: Session, user: User, workspace_id: int) -> Work
     return workspace
 
 
-def _validate_active_company_users(db: Session, tenant_id: int, user_ids: list[int]) -> list[int]:
+def validate_active_company_users(db: Session, tenant_id: int, user_ids: list[int]) -> list[int]:
     unique_ids = list(dict.fromkeys(user_ids))
     if not unique_ids:
         return []
@@ -52,7 +59,7 @@ def _validate_active_company_users(db: Session, tenant_id: int, user_ids: list[i
     return unique_ids
 
 
-def _add_members(db: Session, workspace_id: int, user_ids: list[int]) -> None:
+def add_members(db: Session, workspace_id: int, user_ids: list[int]) -> None:
     if not user_ids:
         return
     existing = {
@@ -66,7 +73,7 @@ def _add_members(db: Session, workspace_id: int, user_ids: list[int]) -> None:
             db.add(WorkspaceMember(workspace_id=workspace_id, user_id=uid))
 
 
-def _link_counts(db: Session, workspace_ids: list[int]) -> dict[int, int]:
+def link_counts(db: Session, workspace_ids: list[int]) -> dict[int, int]:
     if not workspace_ids:
         return {}
     rows = (
@@ -78,19 +85,28 @@ def _link_counts(db: Session, workspace_ids: list[int]) -> dict[int, int]:
     return dict(rows)
 
 
-def _workspace_members(db: Session, workspace_id: int) -> list[User]:
+def workspace_members_query(db: Session, workspace_id: int):
     return (
         db.query(User)
         .join(WorkspaceMember, WorkspaceMember.user_id == User.id)
         .filter(WorkspaceMember.workspace_id == workspace_id)
         .order_by(User.id)
-        .all()
     )
 
 
-def _to_workspace_detail(db: Session, workspace: Workspace, role: str) -> WorkspaceDetailOut:
-    count = _link_counts(db, [workspace.id]).get(workspace.id, 0)
-    members = [to_out(u) for u in _workspace_members(db, workspace.id)]
+def workspace_members(db: Session, workspace_id: int) -> list[User]:
+    return workspace_members_query(db, workspace_id).all()
+
+
+def to_workspace_detail(
+    db: Session,
+    workspace: Workspace,
+    role: str,
+    *,
+    link_count: int | None = None,
+) -> WorkspaceDetailOut:
+    count = link_counts(db, [workspace.id]).get(workspace.id, 0) if link_count is None else link_count
+    members = [to_out(u) for u in workspace_members(db, workspace.id)]
     return WorkspaceDetailOut(
         id=workspace.id,
         name=workspace.name,
@@ -102,11 +118,16 @@ def _to_workspace_detail(db: Session, workspace: Workspace, role: str) -> Worksp
     )
 
 
-@router.get("", response_model=list[WorkspaceOut])
-def list_workspaces(user: User = Depends(get_active_user), db: Session = Depends(get_db)):
-    workspaces = accessible_workspace_query(db, user).order_by(Workspace.id).all()
+@router.get("", response_model=PageOut[WorkspaceOut])
+def list_workspaces(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    user: User = Depends(get_active_user),
+    db: Session = Depends(get_db),
+):
+    workspaces, total, pages = paginate(accessible_workspace_query(db, user).order_by(Workspace.id), page, page_size)
     ws_ids = [w.id for w in workspaces]
-    link_counts = _link_counts(db, ws_ids)
+    ws_link_counts = link_counts(db, ws_ids)
     member_counts = (
         dict(
             db.query(WorkspaceMember.workspace_id, func.count(WorkspaceMember.id))
@@ -117,17 +138,18 @@ def list_workspaces(user: User = Depends(get_active_user), db: Session = Depends
         if ws_ids
         else {}
     )
-    return [
+    items = [
         WorkspaceOut(
             id=w.id,
             name=w.name,
             description=w.description,
-            link_count=link_counts.get(w.id, 0),
+            link_count=ws_link_counts.get(w.id, 0),
             member_count=member_counts.get(w.id, 0),
             role=user.role,
         )
         for w in workspaces
     ]
+    return PageOut(items=items, total=total, page=page, page_size=page_size, pages=pages)
 
 
 @router.get("/{workspace_id}", response_model=WorkspaceDetailOut)
@@ -137,7 +159,7 @@ def get_workspace(
     db: Session = Depends(get_db),
 ):
     workspace = get_accessible_workspace(db, user, workspace_id)
-    return _to_workspace_detail(db, workspace, user.role)
+    return to_workspace_detail(db, workspace, user.role)
 
 
 @router.post("", response_model=WorkspaceDetailOut, status_code=201)
@@ -146,7 +168,7 @@ def create_workspace(
     actor: User = Depends(require_admin_or_coordinator),
     db: Session = Depends(get_db),
 ):
-    member_ids = _validate_active_company_users(db, actor.tenant_id, data.member_ids)
+    member_ids = validate_active_company_users(db, actor.tenant_id, data.member_ids)
     workspace = Workspace(
         tenant_id=actor.tenant_id,
         name=data.name,
@@ -154,21 +176,30 @@ def create_workspace(
         created_by=actor.id,
     )
     db.add(workspace)
+    db.flush()
+    for uid in member_ids:
+        db.add(WorkspaceMember(workspace_id=workspace.id, user_id=uid))
     db.commit()
-    db.refresh(workspace)
-    _add_members(db, workspace.id, member_ids)
-    db.commit()
-    return _to_workspace_detail(db, workspace, actor.role)
+    return to_workspace_detail(db, workspace, actor.role, link_count=0)
 
 
-@router.get("/{workspace_id}/members", response_model=list[UserOut])
+@router.get("/{workspace_id}/members", response_model=PageOut[UserOut])
 def list_workspace_members(
     workspace_id: int,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
     actor: User = Depends(require_admin_or_coordinator),
     db: Session = Depends(get_db),
 ):
-    workspace = _get_workspace(db, actor.tenant_id, workspace_id)
-    return [to_out(u) for u in _workspace_members(db, workspace.id)]
+    workspace = get_tenant_workspace(db, actor.tenant_id, workspace_id)
+    members, total, pages = paginate(workspace_members_query(db, workspace.id), page, page_size)
+    return PageOut(
+        items=[to_out(u) for u in members],
+        total=total,
+        page=page,
+        page_size=page_size,
+        pages=pages,
+    )
 
 
 @router.post("/{workspace_id}/members", response_model=WorkspaceDetailOut)
@@ -178,21 +209,21 @@ def add_workspace_members(
     actor: User = Depends(require_admin_or_coordinator),
     db: Session = Depends(get_db),
 ):
-    workspace = _get_workspace(db, actor.tenant_id, workspace_id)
-    target_ids = list(data.user_ids)
+    workspace = get_tenant_workspace(db, actor.tenant_id, workspace_id)
+    member_ids = validate_active_company_users(db, actor.tenant_id, data.user_ids)
     if data.email is not None:
         user_by_mail = (
-            db.query(User)
+            db.query(User.id)
             .filter(User.email == data.email.lower(), User.tenant_id == actor.tenant_id, User.status == "active")
             .first()
         )
         if user_by_mail is None:
             raise HTTPException(400, "Only active users of the same company can be added")
-        target_ids.append(user_by_mail.id)
-    member_ids = _validate_active_company_users(db, actor.tenant_id, target_ids)
-    _add_members(db, workspace.id, member_ids)
+        if user_by_mail[0] not in member_ids:
+            member_ids.append(user_by_mail[0])
+    add_members(db, workspace.id, member_ids)
     db.commit()
-    return _to_workspace_detail(db, workspace, actor.role)
+    return to_workspace_detail(db, workspace, actor.role)
 
 
 @router.delete("/{workspace_id}/members/{user_id}", response_model=WorkspaceDetailOut)
@@ -202,7 +233,7 @@ def remove_workspace_member(
     actor: User = Depends(require_admin_or_coordinator),
     db: Session = Depends(get_db),
 ):
-    workspace = _get_workspace(db, actor.tenant_id, workspace_id)
+    workspace = get_tenant_workspace(db, actor.tenant_id, workspace_id)
     membership = (
         db.query(WorkspaceMember)
         .filter(WorkspaceMember.workspace_id == workspace.id, WorkspaceMember.user_id == user_id)
@@ -212,4 +243,4 @@ def remove_workspace_member(
         raise HTTPException(404, "User is not a member of this workspace")
     db.delete(membership)
     db.commit()
-    return _to_workspace_detail(db, workspace, actor.role)
+    return to_workspace_detail(db, workspace, actor.role)

@@ -11,7 +11,7 @@ def send_email(to: str, subject: str, body: str) -> None:
     msg["Subject"] = subject
     msg.set_content(body)
 
-    with smtplib.SMTP(settings.smtp_host, settings.smtp_port) as server:
+    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as server:
         server.send_message(msg)
 
 
@@ -55,7 +55,7 @@ def send_temp_password_email(
     )
 
 
-def _send_user_link_email(
+def send_user_link_email(
     to: str,
     name: str,
     subject: str,
@@ -71,7 +71,7 @@ def _send_user_link_email(
 
 
 def send_invite_link_email(to: str, name: str, inviter: str, workspace: str, url: str) -> None:
-    _send_user_link_email(
+    send_user_link_email(
         to,
         name,
         subject=f"Your {workspace} invite link on Snip",
@@ -95,7 +95,7 @@ def send_magic_link_email(to: str, url: str) -> None:
 
 
 def send_reset_link_email(to: str, name: str, admin_name: str, workspace: str, url: str) -> None:
-    _send_user_link_email(
+    send_user_link_email(
         to,
         name,
         subject=f"Reset your {workspace} password on Snip",

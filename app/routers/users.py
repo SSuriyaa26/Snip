@@ -1,17 +1,53 @@
+from dataclasses import dataclass
+from typing import Callable
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from .. import tokens
 from ..auth_helpers import to_out
 from ..config import settings
-from ..database import get_db
+from ..database import get_db, paginate
 from ..deps import get_active_user, require_admin_or_coordinator
 from ..email import send_invite_link_email, send_reset_link_email, send_temp_password_email
 from ..models import Tenant, User
-from ..schemas import DisableIn, Role, UserCreateIn, UserOut, UserPageOut, UserWithTempPasswordOut
+from ..schemas import DisableIn, PageOut, Role, UserCreateIn, UserOut, UserWithTempPasswordOut
 from ..security import generate_temp_password, hash_password
 
 router = APIRouter(prefix="/users", tags=["users"])
+
+
+@dataclass(frozen=True)
+class LinkSpec:
+    token_type: str
+    minutes: int
+    path: str
+    label: str
+    sender: Callable[..., None]
+    revoked_only_limit: bool = False
+
+
+INVITE_LINK = LinkSpec(
+    token_type="invite_link",
+    minutes=tokens.INVITE_LINK_MINUTES,
+    path="/auth/invite/accept",
+    label="Invite link",
+    sender=send_invite_link_email,
+    revoked_only_limit=True,
+)
+
+RESET_LINK = LinkSpec(
+    token_type="reset_link",
+    minutes=30,
+    path="/auth/reset-password/link",
+    label="Password reset link",
+    sender=send_reset_link_email,
+)
+
+BLOCKED_STATUS_ERRORS = {
+    "disabled": "Enable this user first",
+    "invite_revoked": "Invite was revoked. Invite this user again first",
+}
 
 
 def assert_can_manage(actor: User, target_role: str) -> None:
@@ -31,7 +67,20 @@ def get_target(db: Session, actor: User, user_id: int) -> User:
     return target
 
 
-def _start_invite(
+def get_manageable_target(
+    db: Session,
+    actor: User,
+    user_id: int,
+    extra_blocked: dict[str, str] | None = None,
+) -> User:
+    target = get_target(db, actor, user_id)
+    errors = BLOCKED_STATUS_ERRORS if extra_blocked is None else {**BLOCKED_STATUS_ERRORS, **extra_blocked}
+    if msg := errors.get(target.status):
+        raise HTTPException(400, msg)
+    return target
+
+
+def start_invite(
     db: Session,
     background: BackgroundTasks,
     actor: User,
@@ -44,55 +93,46 @@ def _start_invite(
     temp = generate_temp_password()
     target.password_hash = hash_password(temp)
     target.status = "invited"
-    db.commit()
-    db.refresh(target)
+    db.flush()
+
     invite_url = None
     if include_link:
         raw = tokens.create_link(db, target, "invite_link", minutes=tokens.INVITE_LINK_MINUTES)
-        db.commit()
         invite_url = f"{settings.base_url.rstrip('/')}/auth/invite/accept?token={raw}"
+
+    out = to_out(target)
+    target_email, target_name = target.email, target.name
+    actor_name, tenant_name = actor.name, tenant.name
+    db.commit()
+
     background.add_task(
-        send_temp_password_email, target.email, target.name, actor.name, tenant.name, temp, invite_url
+        send_temp_password_email, target_email, target_name, actor_name, tenant_name, temp, invite_url
     )
-    return UserWithTempPasswordOut(user=to_out(target), temporary_password=temp)
+    return UserWithTempPasswordOut(user=out, temporary_password=temp)
 
 
-def _send_user_link(
+def send_user_link(
     db: Session,
     background: BackgroundTasks,
     actor: User,
-    user_id: int,
-    token_type: str,
-    minutes: int,
-    path: str,
-    label: str,
-    sender,
-    *,
-    require_status: str | None = None,
-    disallow_status: str | None = None,
-    disallow_message: str = "",
-    revoked_only_limit: bool = False,
+    target: User,
+    spec: LinkSpec,
 ) -> dict[str, str]:
-    target = get_target(db, actor, user_id)
-    if target.status == "disabled":
-        raise HTTPException(400, "Enable this user first")
-    if target.status == "invite_revoked":
-        raise HTTPException(400, "Invite was revoked. Invite this user again first")
-    if require_status and target.status != require_status:
-        raise HTTPException(400, disallow_message)
-    if disallow_status and target.status == disallow_status:
-        raise HTTPException(400, disallow_message)
-    if tokens.count_recent(db, target, token_type, 24 * 60, revoked_only=revoked_only_limit) >= tokens.MAX_LINKS_PER_DAY:
-        raise HTTPException(429, f"Too many {label.lower()}s sent to this user today. Try again tomorrow.")
+    recent = tokens.count_recent(db, target, spec.token_type, 24 * 60, revoked_only=spec.revoked_only_limit)
+    if recent >= tokens.MAX_LINKS_PER_DAY:
+        raise HTTPException(429, f"Too many {spec.label.lower()}s sent to this user today. Try again tomorrow.")
     tenant = db.get(Tenant, actor.tenant_id)
-    raw = tokens.create_link(db, target, token_type, minutes=minutes)
+    raw = tokens.create_link(db, target, spec.token_type, minutes=spec.minutes)
+    target_email, target_name = target.email, target.name
+    actor_name, tenant_name = actor.name, tenant.name
     db.commit()
-    url = f"{settings.base_url.rstrip('/')}{path}?token={raw}"
-    background.add_task(sender, target.email, target.name, actor.name, tenant.name, url)
-    return {"message": f"{label} sent to {target.email}."}
+
+    url = f"{settings.base_url.rstrip('/')}{spec.path}?token={raw}"
+    background.add_task(spec.sender, target_email, target_name, actor_name, tenant_name, url)
+    return {"message": f"{spec.label} sent to {target_email}."}
 
 
-@router.get("", response_model=UserPageOut)
+@router.get("", response_model=PageOut[UserOut])
 def list_users(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
@@ -100,19 +140,20 @@ def list_users(
     actor: User = Depends(get_active_user),
     db: Session = Depends(get_db),
 ):
-    if actor.role not in ("admin", "coordinator") and (actor.role != "member" or role != "viewer"):
+    can_list_all = actor.role in ("admin", "coordinator")
+    can_list_viewers = actor.role == "member" and role == "viewer"
+    if not (can_list_all or can_list_viewers):
         raise HTTPException(403, "Admins and coordinators only")
     query = db.query(User).filter(User.tenant_id == actor.tenant_id)
     if role is not None:
         query = query.filter(User.role == role)
-    total = query.count()
-    users = query.order_by(User.id).offset((page - 1) * page_size).limit(page_size).all()
-    return UserPageOut(
+    users, total, pages = paginate(query.order_by(User.id), page, page_size)
+    return PageOut(
         items=[to_out(u) for u in users],
         total=total,
         page=page,
         page_size=page_size,
-        pages=(total + page_size - 1) // page_size,
+        pages=pages,
     )
 
 
@@ -142,7 +183,7 @@ def add_user(
         password_hash="",
     )
     db.add(user)
-    return _start_invite(db, background, actor, user, tenant)
+    return start_invite(db, background, actor, user, tenant)
 
 
 @router.post("/{user_id}/revoke-invite", response_model=UserOut)
@@ -157,8 +198,9 @@ def revoke_invite(
     tokens.revoke_live(db, target)
     target.password_hash = ""
     target.status = "invite_revoked"
+    out = to_out(target)
     db.commit()
-    return to_out(target)
+    return out
 
 
 @router.post("/{user_id}/invite-again", response_model=UserWithTempPasswordOut)
@@ -171,7 +213,7 @@ def invite_again(
     target = get_target(db, actor, user_id)
     if target.status != "invite_revoked":
         raise HTTPException(400, "Only revoked invites can be invited again")
-    return _start_invite(db, background, actor, target)
+    return start_invite(db, background, actor, target)
 
 
 @router.post("/{user_id}/invite-link")
@@ -181,20 +223,10 @@ def resend_invite_link(
     actor: User = Depends(require_admin_or_coordinator),
     db: Session = Depends(get_db),
 ):
-    return _send_user_link(
-        db,
-        background,
-        actor,
-        user_id,
-        "invite_link",
-        tokens.INVITE_LINK_MINUTES,
-        "/auth/invite/accept",
-        "Invite link",
-        send_invite_link_email,
-        require_status="invited",
-        disallow_message="User has already activated their account",
-        revoked_only_limit=True,
-    )
+    target = get_manageable_target(db, actor, user_id)
+    if target.status != "invited":
+        raise HTTPException(400, "User has already activated their account")
+    return send_user_link(db, background, actor, target, INVITE_LINK)
 
 
 @router.post("/{user_id}/reset-password", response_model=UserWithTempPasswordOut)
@@ -204,13 +236,9 @@ def reset_password(
     actor: User = Depends(require_admin_or_coordinator),
     db: Session = Depends(get_db),
 ):
-    target = get_target(db, actor, user_id)
-    if target.status == "disabled":
-        raise HTTPException(400, "Enable this user first")
-    if target.status == "invite_revoked":
-        raise HTTPException(400, "Invite was revoked. Invite this user again first")
-    return _start_invite(db, background, actor, target, include_link=False)
-
+    target = get_manageable_target(db, actor, user_id)
+    return start_invite(db, background, actor, target, include_link=False)
+ 
 
 @router.post("/{user_id}/reset-link")
 def send_reset_link(
@@ -219,19 +247,8 @@ def send_reset_link(
     actor: User = Depends(require_admin_or_coordinator),
     db: Session = Depends(get_db),
 ):
-    return _send_user_link(
-        db,
-        background,
-        actor,
-        user_id,
-        "reset_link",
-        30,
-        "/auth/reset-password/link",
-        "Password reset link",
-        send_reset_link_email,
-        disallow_status="pending",
-        disallow_message="User has not verified their email yet",
-    )
+    target = get_manageable_target(db, actor, user_id, {"pending": "User has not verified their email yet"})
+    return send_user_link(db, background, actor, target, RESET_LINK)
 
 
 @router.post("/{user_id}/disable", response_model=UserOut)
@@ -245,8 +262,9 @@ def disable_user(
     target.status = "disabled"
     target.disabled_reason = data.reason
     tokens.revoke_live(db, target)
+    out = to_out(target)
     db.commit()
-    return to_out(target)
+    return out
 
 
 @router.post("/{user_id}/enable", response_model=UserWithTempPasswordOut)
@@ -260,4 +278,4 @@ def enable_user(
     if target.status != "disabled":
         raise HTTPException(400, "User is not disabled")
     target.disabled_reason = None
-    return _start_invite(db, background, actor, target, include_link=False)
+    return start_invite(db, background, actor, target, include_link=False)

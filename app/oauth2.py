@@ -17,9 +17,9 @@ USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
 SCOPES = "https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile"
 
 
-def _redirect_uri() -> str:
+def redirect_uri() -> str:
     # Share the same registered callback URL as OIDC so Google Cloud Console only needs one redirect URI
-    return settings.google_redirect_uri
+    return settings.googleredirect_uri
 
 
 def start_login(db: Session) -> str:
@@ -39,7 +39,7 @@ def start_login(db: Session) -> str:
     params = {
         "response_type": "code",
         "client_id": settings.google_client_id,
-        "redirect_uri": _redirect_uri(),
+        "redirect_uri": redirect_uri(),
         "scope": SCOPES,
         "state": state,
         "code_challenge": challenge,
@@ -64,7 +64,7 @@ def verify_callback(db: Session, code: str, state: str) -> dict:
     token_resp = requests.post(TOKEN_URL, data={
         "grant_type": "authorization_code",
         "code": code,
-        "redirect_uri": _redirect_uri(),
+        "redirect_uri": redirect_uri(),
         "client_id": settings.google_client_id,
         "client_secret": settings.google_client_secret,
         "code_verifier": row.code_verifier,

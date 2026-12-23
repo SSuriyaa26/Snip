@@ -37,8 +37,7 @@ def signup(data: SignupIn, background: BackgroundTasks, db: Session = Depends(ge
 
     tenant = Tenant(name=data.company_name, domain=tenant_domain)
     db.add(tenant)
-    db.commit()
-    db.refresh(tenant)
+    db.flush()
     admin = User(
         tenant_id=tenant.id,
         name=data.name,
@@ -48,10 +47,9 @@ def signup(data: SignupIn, background: BackgroundTasks, db: Session = Depends(ge
         password_hash=hash_password(data.password),
     )
     db.add(admin)
-    db.commit()
-    db.refresh(admin)
+    db.flush()
     send_otp(db, background, admin, "signup_otp", "Verify your Snip admin account")
-    return SignupOut(email=admin.email)
+    return SignupOut(email=email)
 
 
 @router.post("/signup/verify", response_model=TokenOut)

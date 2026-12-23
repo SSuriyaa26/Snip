@@ -1,10 +1,10 @@
 import re
 from datetime import datetime
-from typing import Literal
+from typing import Generic, Literal, TypeVar
 from urllib.parse import urlsplit
-
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
+T = TypeVar("T")
 Role = Literal["admin", "coordinator", "member", "viewer"]
 NewUserRole = Literal["coordinator", "member", "viewer"]
 
@@ -52,8 +52,8 @@ class UserOut(BaseModel):
     disabled_reason: str | None = None
 
 
-class UserPageOut(BaseModel):
-    items: list[UserOut]
+class PageOut(BaseModel, Generic[T]):
+    items: list[T]
     total: int
     page: int
     page_size: int
@@ -128,7 +128,7 @@ LINK_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 RESERVED_LINK_NAMES = {"auth", "users", "workspaces", "links", "docs", "redoc", "openapi.json"}
 
 
-def _validate_http_url(value: str) -> str:
+def validate_http_url(value: str) -> str:
     url = value.strip()
     if not url or any(c.isspace() for c in url):
         raise ValueError("Invalid destination URL")
@@ -147,7 +147,7 @@ class LinkCreateIn(BaseModel):
     @field_validator("destination_url")
     @classmethod
     def validate_destination_url(cls, value: str) -> str:
-        return _validate_http_url(value)
+        return validate_http_url(value)
 
     @field_validator("name")
     @classmethod
@@ -171,7 +171,7 @@ class LinkUpdateIn(BaseModel):
     @field_validator("destination_url")
     @classmethod
     def validate_destination_url(cls, value: str | None) -> str | None:
-        return _validate_http_url(value) if value is not None else None
+        return validate_http_url(value) if value is not None else None
 
 
 class LinkShareIn(BaseModel):
@@ -198,8 +198,33 @@ class LinkOut(BaseModel):
     owner_id: int
     owner: str = ""
     owner_status: str = "active"
+    click_count: int = 0
     deleted_at: datetime | None = None
     days_left: int | None = None
     expires_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class ClickOut(BaseModel):
+    id: int
+    link_id: int
+    timestamp: datetime
+    referrer: str | None = None
+    ip_hash: str
+
+
+class ClickPageOut(PageOut[ClickOut]):
+    link_id: int
+    code: str
+    click_count: int
+
+
+class LinkClickSummaryOut(BaseModel):
+    link_id: int
+    code: str
+    title: str | None = None
+    short_url: str
+    destination_url: str
+    workspace_id: int
+    click_count: int = 0

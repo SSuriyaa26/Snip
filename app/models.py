@@ -93,12 +93,12 @@ class Link(Base):
 
     id = Column(Integer, primary_key=True)
     workspace_id = Column(Integer, ForeignKey("workspaces.id"), index=True, nullable=False)
-    created_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_by = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
     code = Column(String(120), unique=True, index=True, nullable=False)
     name = Column(String(120), nullable=True)
     destination_url = Column(String, nullable=False)
     title = Column(String(200), nullable=True)
-    deleted_at = Column(DateTime(timezone=True), nullable=True)
+    deleted_at = Column(DateTime(timezone=True), index=True, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
@@ -114,3 +114,13 @@ class LinkShare(Base):
     user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class Click(Base):
+    __tablename__ = "clicks"
+
+    id = Column(Integer, primary_key=True)
+    link_id = Column(Integer, ForeignKey("links.id", ondelete="CASCADE"), index=True, nullable=False)
+    timestamp = Column(DateTime(timezone=True), server_default=func.now(), index=True, nullable=False)
+    referrer = Column(String, nullable=True)
+    ip_hash = Column(String(64), nullable=False)

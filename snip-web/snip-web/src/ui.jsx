@@ -43,6 +43,17 @@ export function Table({head,rows,rowClass}){
   </table></div>
 }
 
+export function Pager({data,page,onPage}){
+  if(!data||!data.pages||data.pages<=1)return null
+  return <div className="row" style={{justifyContent:'space-between',alignItems:'center'}}>
+    <span className="sub">Page {data.page} of {data.pages} &middot; {data.total} total</span>
+    <div className="row">
+      <button type="button" disabled={page<=1} onClick={()=>onPage(page-1)}>Previous</button>
+      <button type="button" disabled={page>=data.pages} onClick={()=>onPage(page+1)}>Next</button>
+    </div>
+  </div>
+}
+
 export function PwHint({pw,name='',email=''}){
   const len=pw.length>=12
   const mix=/[a-z]/.test(pw)&&/[A-Z]/.test(pw)&&/\d/.test(pw)&&/[^A-Za-z0-9]/.test(pw)

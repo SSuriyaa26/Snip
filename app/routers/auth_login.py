@@ -55,7 +55,7 @@ def verify_login_code(data: CodeIn, db: Session = Depends(get_db)):
     return issue_session(db, user)
 
 
-def _verify_magic_link(db: Session, token: str) -> TokenOut:
+def verify_magic_link(db: Session, token: str) -> TokenOut:
     row, user = get_link_target(db, "magic_link", token, "Sign-in link", invalid_status=401)
     tokens.consume_link(row)
     return issue_session(db, user)
@@ -74,12 +74,12 @@ def request_magic_link(data: EmailIn, background: BackgroundTasks, db: Session =
 
 @router.post("/magic-link/verify", response_model=TokenOut)
 def verify_magic_link_post(data: MagicLinkVerifyIn, db: Session = Depends(get_db)):
-    return _verify_magic_link(db, data.token)
+    return verify_magic_link(db, data.token)
 
 
 @router.get("/magic-link/verify", response_model=TokenOut)
 def verify_magic_link_get(token: str, db: Session = Depends(get_db)):
-    return _verify_magic_link(db, token)
+    return verify_magic_link(db, token)
 
 
 @router.post("/signout")

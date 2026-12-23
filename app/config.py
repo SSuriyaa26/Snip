@@ -19,6 +19,16 @@ class Settings(BaseSettings):
     smtp_port: int = 1025
     mail_from: str = "Snip <no-reply@snip.to>"
 
+    redis_url: str = "redis://localhost:6379/0"
+    redirect_rate_limit: int = 300
+    redirect_rate_window_seconds: int = 60
+    link_cache_ttl_seconds: int = 3600
+
+    rabbitmq_url: str = "amqp://guest:guest@localhost:5672/"
+    clicks_queue_name: str = "clicks.write"
+    click_writer_batch_size: int = 200
+    click_writer_flush_seconds: float = 0.5
+
     google_client_id: str = ""
     google_client_secret: str = ""
     google_redirect_uri: str = "http://127.0.0.1:8000/auth/google/callback"

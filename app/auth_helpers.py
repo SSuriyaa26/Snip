@@ -60,10 +60,13 @@ def ensure_can_sign_in(user: User) -> None:
 
 
 def issue_session(db: Session, user: User) -> TokenOut:
-    db.commit()
+    user_id = user.id
+    must_change = user.status == "invited"
+    if db.new or db.dirty or db.deleted:
+        db.commit()
     return TokenOut(
-        access_token=create_token(user.id),
-        must_change_password=(user.status == "invited"),
+        access_token=create_token(user_id),
+        must_change_password=must_change,
     )
 
 
@@ -112,7 +115,7 @@ def apply_new_password(db: Session, user: User, new_password: str) -> None:
         user.status = "active"
 
 
-def _raise_link_error(status_code: int, reason: str, message: str, action: str) -> None:
+def raise_link_error(status_code: int, reason: str, message: str, action: str) -> None:
     raise HTTPException(status_code, {"reason": reason, "message": message, "action": action})
 
 
@@ -127,7 +130,7 @@ def get_link_target(
     row, reason = tokens.inspect_link(db, token_type, raw_token)
     user = db.get(User, row.user_id) if row else None
     if user is not None and user.status == "disabled":
-        _raise_link_error(
+        raise_link_error(
             status.HTTP_403_FORBIDDEN,
             "disabled",
             "Your account is disabled.",
@@ -135,14 +138,14 @@ def get_link_target(
         )
     if reason is not None:
         desc, action = LINK_ERRORS[reason]
-        _raise_link_error(invalid_status, reason, f"{label} {desc}", action)
+        raise_link_error(invalid_status, reason, f"{label} {desc}", action)
     if user is None:
-        _raise_link_error(invalid_status, "invalid", f"{label} is invalid.", LINK_ERRORS["invalid"][1])
+        raise_link_error(invalid_status, "invalid", f"{label} is invalid.", LINK_ERRORS["invalid"][1])
     ensure_can_sign_in(user)
     if require_status and user.status != require_status:
         fallback = "used" if user.status == "active" else "invalid"
         desc, action = LINK_ERRORS[fallback]
-        _raise_link_error(invalid_status, fallback, f"{label} {desc}", action)
+        raise_link_error(invalid_status, fallback, f"{label} {desc}", action)
     return row, user
 
 

@@ -9,13 +9,13 @@ import './styles.css'
 
 function Shell(){
   const loc=useLocation()
-  const me=useData('/auth/me'),spaces=useData('/workspaces'),[picked,setWs]=useState(null)
+  const me=useData('/auth/me'),spaces=useData('/workspaces?page_size=100'),[picked,setWs]=useState(null)
   if(me.error)return <Navigate to="/signin"/>
   if(!me.data||(!spaces.data&&!spaces.error))return <p className="sub" style={{padding:32}}>Loading…</p>
   const u=me.data
   if(u.status==='waiting_for_first_sign_in')return <A.ForceSetPassword user={u} onDone={me.reload}/>
   const admin=u.role==='admin',coord=u.role==='coordinator'||admin
-  const wsList=spaces.data||[]
+  const wsList=spaces.data?.items??spaces.data??[]
   const ws=wsList.some(x=>x.id===picked)?picked:(wsList[0]?.id??null)
   const inAdmin=admin&&loc.pathname.startsWith('/admin')
   const showWsBox=!inAdmin&&wsList.length>0&&['/links','/people','/trash'].some(p=>loc.pathname.startsWith(p))
