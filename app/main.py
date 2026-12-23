@@ -1,14 +1,17 @@
 from fastapi import FastAPI
 
-from .database import Base, engine
-from .routers import auth, links, redirect, users, workspaces
+from .database import init_db
+from .routers import audit, auth, links, notifications, redirect, reports, users, workspaces
 
-Base.metadata.create_all(bind=engine)
+init_db()
 
 app = FastAPI()
 app.include_router(auth.router)
 app.include_router(users.router)
 app.include_router(workspaces.router)
 app.include_router(links.router)
+app.include_router(reports.router)
+app.include_router(notifications.router)
+app.include_router(audit.router)
 app.include_router(redirect.router)
 

@@ -322,7 +322,7 @@ function ShareModal({ link, viewers, shares, onClose }) {
 
 export function Shared() {
   const [page, setPage] = useState(1)
-  const q = useData(`/links/shared?page=${page}`)
+  const q = useData(`/links/shared?page=${page}`, 5000)
   return <>
     <div className="head"><div><h1>Shared with me</h1><span className="sub">Single links shared with you from workspaces you&rsquo;re not in.</span></div></div>
     <div className="banner">You see these shared links only. The rest of their workspace stays private. Access ends on the date shown.</div>
@@ -336,6 +336,41 @@ export function Shared() {
           l.owner,
           <b>{l.click_count ?? 0}</b>,
           l.expires_at ? `until ${l.expires_at.slice(0, 10)}` : 'no end date'
+        ])} />
+        <Pager data={d} page={page} onPage={setPage} />
+      </>
+    }}</State>
+  </>
+}
+
+export function Notifications({ poll }) {
+  const [page, setPage] = useState(1)
+  const q = useData(`/notifications?page=${page}`, 5000)
+  const unread = q.data?.unread_count ?? poll?.data?.unread_count ?? 0
+
+  async function markRead(id) {
+    try { await api(`/notifications/${id}/read`, 'POST'); q.reload(); poll?.reload() } catch (ex) { alert(ex.message) }
+  }
+  async function markAllRead() {
+    try { await api('/notifications/read-all', 'POST'); q.reload(); poll?.reload() } catch (ex) { alert(ex.message) }
+  }
+
+  return <>
+    <div className="head">
+      <div><h1>Notifications</h1><span className="sub">{unread > 0 ? `${unread} unread` : 'All caught up'} &middot; updates automatically every 5s</span></div>
+      <div className="row">
+        <button type="button" onClick={() => { q.reload(); poll?.reload() }}>Refresh</button>
+        {unread > 0 && <button type="button" className="primary" onClick={markAllRead}>Mark all read</button>}
+      </div>
+    </div>
+    <State q={q}>{d => {
+      const list = d.items ?? []
+      return <>
+        <Table head={['NOTIFICATION', 'RECEIVED', 'STATUS', '']} rows={list.map(n => [
+          <><b>{n.title}</b><br /><span className="sub">{n.message}</span>{n.link_id && <> <Link to={`/links/${n.link_id}`}>Open link &rarr;</Link></>}</>,
+          <span className="sub">{fmt(n.created_at)}</span>,
+          n.read_at ? <span className="sub">Read</span> : <b className="ok-text">Unread</b>,
+          n.read_at ? <span className="sub">&mdash;</span> : <button type="button" onClick={() => markRead(n.id)}>Mark read</button>
         ])} />
         <Pager data={d} page={page} onPage={setPage} />
       </>

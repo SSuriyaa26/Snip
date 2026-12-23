@@ -1,6 +1,7 @@
 import json
 import logging
 import threading
+import uuid
 from datetime import datetime
 
 import pika
@@ -9,11 +10,6 @@ from pika.exceptions import AMQPError
 from .config import settings
 
 logger = logging.getLogger(__name__)
-
-_PERSISTENT_PROPS = pika.BasicProperties(
-    content_type="application/json",
-    delivery_mode=pika.DeliveryMode.Persistent,
-)
 
 _conn_lock = threading.Lock()
 _confirm_lock = threading.Lock()
@@ -83,14 +79,17 @@ def publish_click(
     timestamp: datetime,
     referrer: str | None,
     ip_hash: str,
+    event_id: str | None = None,
 ) -> bool:
     """Publish a click event to the durable RabbitMQ queue.
 
     Returns True when confirmed by RabbitMQ, False if RabbitMQ is unavailable
     so the caller can fall back to a synchronous DB insert.
     """
+    eid = event_id or uuid.uuid4().hex
     payload = json.dumps(
         {
+            "event_id": eid,
             "link_id": link_id,
             "timestamp": timestamp.isoformat(),
             "referrer": referrer,
@@ -98,6 +97,11 @@ def publish_click(
         },
         separators=(",", ":"),
     ).encode()
+    props = pika.BasicProperties(
+        content_type="application/json",
+        delivery_mode=pika.DeliveryMode.Persistent,
+        message_id=eid,
+    )
 
     for attempt in range(2):
         ev = threading.Event()
@@ -113,7 +117,7 @@ def publish_click(
                 exchange="",
                 routing_key=settings.clicks_queue_name,
                 body=payload,
-                properties=_PERSISTENT_PROPS,
+                properties=props,
                 mandatory=True,
                 on_publish=on_publish,
             )

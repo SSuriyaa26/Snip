@@ -15,6 +15,16 @@ class Settings(BaseSettings):
     minio_bucket: str = "snip-qr"
     minio_secure: bool = False
 
+    reports_dir: str = "storage/reports"
+    report_ttl_days: int = 7
+    reports_queue_name: str = "reports.build"
+    reports_dlq_name: str = "reports.build.dlq"
+    report_max_attempts: int = 3
+
+    share_events_queue_name: str = "links.shared"
+    share_events_dlq_name: str = "links.shared.dlq"
+    share_event_max_attempts: int = 3
+
     smtp_host: str = "localhost"
     smtp_port: int = 1025
     mail_from: str = "Snip <no-reply@snip.to>"

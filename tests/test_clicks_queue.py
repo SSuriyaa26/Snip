@@ -1,9 +1,12 @@
 """End-to-end test for RabbitMQ clicks.write queue and batch click writer."""
 
+from datetime import datetime, timezone
+import json
 import os
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import pika
@@ -13,6 +16,7 @@ TEST_DB = Path("test_clicks_queue.sqlite3")
 os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DB}"
 
 from app.click_queue import close_thread_channel
+from app.click_writer import consume_clicks
 from app.config import settings
 from app.database import Base, SessionLocal, engine
 from app.main import app
@@ -124,6 +128,75 @@ def test_1000_redirects_queued_then_written_by_worker():
             keys = redis_client.keys(f"rate_limits:redirect:{{{ip}}}:*")
             if keys:
                 redis_client.delete(*keys)
+        engine.dispose()
+        db_file = Path(engine.url.database) if engine.url.database else TEST_DB
+        if db_file.exists():
+            db_file.unlink()
+
+
+def test_replaying_5000_already_processed_messages_changes_no_row_counts():
+    code = _seed_link()
+    _purge_queue()
+    try:
+        with SessionLocal() as db:
+            link_id = db.query(Link.id).filter(Link.code == code).scalar()
+
+        ts = datetime(2026, 12, 23, 4, 0, 0, tzinfo=timezone.utc).isoformat()
+        payloads = [
+            (
+                eid := uuid.uuid4().hex,
+                json.dumps(
+                    {
+                        "event_id": eid,
+                        "link_id": link_id,
+                        "timestamp": ts,
+                        "referrer": None,
+                        "ip_hash": f"{i:064x}",
+                    },
+                    separators=(",", ":"),
+                ).encode(),
+            )
+            for i in range(5000)
+        ]
+
+        def _publish_all():
+            conn = pika.BlockingConnection(pika.URLParameters(settings.rabbitmq_url))
+            try:
+                ch = conn.channel()
+                ch.queue_declare(queue=settings.clicks_queue_name, durable=True)
+                ch.confirm_delivery()
+                for eid, body in payloads:
+                    ch.basic_publish(
+                        exchange="",
+                        routing_key=settings.clicks_queue_name,
+                        body=body,
+                        properties=pika.BasicProperties(
+                            content_type="application/json",
+                            delivery_mode=pika.DeliveryMode.Persistent,
+                            message_id=eid,
+                        ),
+                    )
+            finally:
+                conn.close()
+
+        # 1. Publish and consume 5,000 messages
+        _publish_all()
+        assert _queue_depth() == 5000
+        consume_clicks(once=True)
+        assert _queue_depth() == 0
+        with SessionLocal() as db:
+            assert db.query(Click).count() == 5000
+
+        # 2. Replay the exact same 5,000 already-processed messages
+        _publish_all()
+        assert _queue_depth() == 5000
+        consume_clicks(once=True)
+        assert _queue_depth() == 0
+        with SessionLocal() as db:
+            assert db.query(Click).count() == 5000
+    finally:
+        close_thread_channel()
+        _purge_queue()
         engine.dispose()
         db_file = Path(engine.url.database) if engine.url.database else TEST_DB
         if db_file.exists():

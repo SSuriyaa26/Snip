@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
+import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
@@ -9,10 +10,17 @@ from ..deps import get_active_user
 from ..link_helpers import get_link_and_workspace, get_link_for_write
 from ..models import LinkShare, User
 from ..schemas import LinkShareIn, LinkShareOut
+from ..share_queue import publish_share_event
+from ..share_worker import run_share_event_fallback
 
 router = APIRouter()
 
 DEFAULT_SHARE_DAYS = 30
+
+
+def _dispatch_share_event(event: dict) -> None:
+    if not publish_share_event(event):
+        run_share_event_fallback(event)
 
 
 @router.get("/{link_id}/shares", response_model=list[LinkShareOut])
@@ -39,6 +47,8 @@ def list_link_shares(link_id: int, user: User = Depends(get_active_user), db: Se
 def share_link(
     link_id: int,
     data: LinkShareIn,
+    background: BackgroundTasks,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     user: User = Depends(get_active_user),
     db: Session = Depends(get_db),
 ):
@@ -65,7 +75,23 @@ def share_link(
         db.add(LinkShare(link_id=link.id, user_id=target.id, expires_at=expires_at))
     else:
         existing.expires_at = expires_at
+
+    event = {
+        "event_id": (idempotency_key.strip()[:64] if idempotency_key and idempotency_key.strip() else uuid.uuid4().hex),
+        "type": "link_shared",
+        "tenant_id": user.tenant_id,
+        "actor_id": user.id,
+        "actor_name": user.name,
+        "target_user_id": target.id,
+        "target_email": target.email,
+        "target_name": target.name,
+        "link_id": link.id,
+        "link_code": link.code,
+        "link_title": link.title,
+        "expires_at": expires_at.isoformat() if expires_at else None,
+    }
     db.commit()
+    background.add_task(_dispatch_share_event, event)
     return {"message": "Link shared."}
 
 

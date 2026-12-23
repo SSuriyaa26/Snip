@@ -1,3 +1,4 @@
+from datetime import datetime
 import smtplib
 from email.message import EmailMessage
 
@@ -102,4 +103,31 @@ def send_reset_link_email(to: str, name: str, admin_name: str, workspace: str, u
         intro=f"{admin_name} sent you a link to reset your {workspace} password on Snip:",
         url=url,
         footer="It expires in 30 minutes and works once.\nIf you didn't expect this, contact your workspace admin.",
+    )
+
+
+def send_link_shared_email(
+    to: str,
+    name: str,
+    sharer_name: str,
+    link_code: str,
+    link_title: str | None,
+    link_url: str,
+    expires_at: datetime | None = None,
+) -> None:
+    label = f"{link_title} (/{link_code})" if link_title else f"/{link_code}"
+    expiry_note = (
+        f"Access ends on {expires_at.date().isoformat()}."
+        if expires_at is not None
+        else "Access has no expiration date."
+    )
+    send_email(
+        to,
+        subject=f"{sharer_name} shared {label} with you on Snip",
+        body=(
+            f"Hi {name},\n\n"
+            f"{sharer_name} shared the link {label} with you on Snip.\n\n"
+            f"View link: {link_url}\n\n"
+            f"{expiry_note}\n"
+        ),
     )

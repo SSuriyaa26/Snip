@@ -120,7 +120,69 @@ class Click(Base):
     __tablename__ = "clicks"
 
     id = Column(Integer, primary_key=True)
+    event_id = Column(String(64), unique=True, nullable=True)
     link_id = Column(Integer, ForeignKey("links.id", ondelete="CASCADE"), index=True, nullable=False)
     timestamp = Column(DateTime(timezone=True), server_default=func.now(), index=True, nullable=False)
     referrer = Column(String, nullable=True)
     ip_hash = Column(String(64), nullable=False)
+
+
+class Report(Base):
+    __tablename__ = "reports"
+
+    id = Column(Integer, primary_key=True)
+    tenant_id = Column(Integer, ForeignKey("tenants.id"), index=True, nullable=False)
+    created_by = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    workspace_id = Column(Integer, ForeignKey("workspaces.id", ondelete="SET NULL"), nullable=True)
+    link_id = Column(Integer, ForeignKey("links.id", ondelete="SET NULL"), nullable=True)
+    format = Column(String(16), default="csv", nullable=False)
+    status = Column(String(20), default="queued", index=True, nullable=False)
+    attempts = Column(Integer, default=0, nullable=False)
+    download_token = Column(String(64), nullable=False)
+    storage_key = Column(String(255), nullable=True)
+    error = Column(String(500), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class Notification(Base):
+    __tablename__ = "notifications"
+
+    id = Column(Integer, primary_key=True)
+    tenant_id = Column(Integer, ForeignKey("tenants.id"), index=True, nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    event_id = Column(String(64), unique=True, nullable=False)
+    type = Column(String(50), nullable=False)
+    link_id = Column(Integer, ForeignKey("links.id", ondelete="SET NULL"), nullable=True)
+    title = Column(String(200), nullable=False)
+    message = Column(String(500), nullable=False)
+    read_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True, nullable=False)
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+
+    id = Column(Integer, primary_key=True)
+    tenant_id = Column(Integer, ForeignKey("tenants.id"), index=True, nullable=False)
+    actor_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    target_user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=True)
+    link_id = Column(Integer, ForeignKey("links.id", ondelete="SET NULL"), index=True, nullable=True)
+    event_id = Column(String(64), unique=True, nullable=False)
+    action = Column(String(64), nullable=False)
+    details = Column(String(1000), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True, nullable=False)
+
+
+class EmailDelivery(Base):
+    __tablename__ = "email_deliveries"
+
+    id = Column(Integer, primary_key=True)
+    event_id = Column(String(64), unique=True, nullable=False)
+    recipient_email = Column(String, nullable=False)
+    subject = Column(String(300), nullable=False)
+    status = Column(String(20), default="sending", nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    sent_at = Column(DateTime(timezone=True), nullable=True)

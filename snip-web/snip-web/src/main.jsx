@@ -10,6 +10,7 @@ import './styles.css'
 function Shell(){
   const loc=useLocation()
   const me=useData('/auth/me'),spaces=useData('/workspaces?page_size=100'),[picked,setWs]=useState(null)
+  const notifs=useData(me.data&&me.data.status==='active'?'/notifications?page=1&page_size=20':'/none',5000)
   if(me.error)return <Navigate to="/signin"/>
   if(!me.data||(!spaces.data&&!spaces.error))return <p className="sub" style={{padding:32}}>Loading…</p>
   const u=me.data
@@ -19,6 +20,7 @@ function Shell(){
   const ws=wsList.some(x=>x.id===picked)?picked:(wsList[0]?.id??null)
   const inAdmin=admin&&loc.pathname.startsWith('/admin')
   const showWsBox=!inAdmin&&wsList.length>0&&['/links','/people','/trash'].some(p=>loc.pathname.startsWith(p))
+  const unread=notifs.data?.unread_count??0
   const nav=inAdmin
     ?[['/admin','Users'],['/workspaces','Workspaces']]
     :[
@@ -26,6 +28,7 @@ function Shell(){
       ['/links','Links'],
       ...(coord&&ws?[[`/people/${ws}`,'People']]:[]),
       u.role==='viewer'?['/shared','Shared with me']:['/trash','Trash'],
+      ['/notifications',<>Notifications {unread>0&&<span className="badge">{unread}</span>}</>],
       ...(admin?[['/admin','Admin console']]:[]),
     ]
   return <User.Provider value={u}><div className="app">
@@ -53,6 +56,7 @@ function Shell(){
       <Route path="links/:id" element={<P.LinkDetail/>}/>
       {coord&&<Route path="people/:ws" element={<P.People spaces={wsList}/>}/>}
       {u.role==='viewer'?<Route path="shared" element={<P.Shared/>}/>:<Route path="trash" element={<P.Trash ws={ws}/>}/>}
+      <Route path="notifications" element={<P.Notifications poll={notifs}/>}/>
       <Route path="*" element={<Navigate to={admin?'/admin':'/workspaces'} replace/>}/>
     </Routes></main>
   </div></User.Provider>

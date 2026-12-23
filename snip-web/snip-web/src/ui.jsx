@@ -7,15 +7,19 @@ export const useUser=()=>useContext(User)
 export const cap=s=>s?s[0].toUpperCase()+s.slice(1).replaceAll('_',' '):''
 export const fmt=iso=>iso?new Date(iso).toLocaleString([],{dateStyle:'medium',timeStyle:'short'}):''
 
-export function useData(path){
+export function useData(path,pollMs=0){
   const [s,set]=useState({data:null,error:null,n:0})
   useEffect(()=>{
     let ok=true
     set(x=>({...x,error:null}))
     if(path==='/none'){set(x=>({...x,data:[],error:null}));return()=>{ok=false}}
-    api(path).then(data=>ok&&set(x=>({...x,data}))).catch(e=>ok&&set(x=>({...x,error:e.message})))
-    return()=>{ok=false}
-  },[path,s.n])
+    const load=()=>api(path).then(data=>ok&&set(x=>({...x,data,error:null}))).catch(e=>ok&&set(x=>({...x,error:e.message})))
+    load()
+    const onVisible=()=>{if(!document.hidden&&pollMs>0)load()}
+    const timer=pollMs>0?setInterval(()=>{if(!document.hidden)load()},pollMs):null
+    if(pollMs>0)document.addEventListener('visibilitychange',onVisible)
+    return()=>{ok=false;if(timer)clearInterval(timer);if(pollMs>0)document.removeEventListener('visibilitychange',onVisible)}
+  },[path,s.n,pollMs])
   return {...s,reload:()=>set(x=>({...x,n:x.n+1}))}
 }
 

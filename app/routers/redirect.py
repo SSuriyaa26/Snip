@@ -1,7 +1,9 @@
 from datetime import datetime, timezone
+import uuid
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse
+from sqlalchemy.exc import IntegrityError
 
 from ..click_queue import publish_click
 from ..database import SessionLocal
@@ -35,10 +37,20 @@ def redirect_to_destination(code: str, request: Request):
     now = datetime.now(timezone.utc)
     referrer = extract_referrer(request)
     ip_hash = hash_client_ip(request)
-    if not publish_click(link_id=link_id, timestamp=now, referrer=referrer, ip_hash=ip_hash):
+    event_id = uuid.uuid4().hex
+    if not publish_click(
+        event_id=event_id,
+        link_id=link_id,
+        timestamp=now,
+        referrer=referrer,
+        ip_hash=ip_hash,
+    ):
         with SessionLocal() as db:
-            db.add(Click(link_id=link_id, timestamp=now, referrer=referrer, ip_hash=ip_hash))
-            db.commit()
+            db.add(Click(event_id=event_id, link_id=link_id, timestamp=now, referrer=referrer, ip_hash=ip_hash))
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
 
     return RedirectResponse(
         url=destination_url,

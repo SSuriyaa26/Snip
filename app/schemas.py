@@ -125,7 +125,18 @@ class WorkspaceDetailOut(WorkspaceOut):
 
 
 LINK_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-RESERVED_LINK_NAMES = {"auth", "users", "workspaces", "links", "docs", "redoc", "openapi.json"}
+RESERVED_LINK_NAMES = {
+    "auth",
+    "users",
+    "workspaces",
+    "links",
+    "reports",
+    "notifications",
+    "audit",
+    "docs",
+    "redoc",
+    "openapi.json",
+}
 
 
 def validate_http_url(value: str) -> str:
@@ -228,3 +239,53 @@ class LinkClickSummaryOut(BaseModel):
     destination_url: str
     workspace_id: int
     click_count: int = 0
+
+
+ReportFormat = Literal["csv", "json"]
+ReportStatus = Literal["queued", "running", "ready", "failed"]
+
+
+class ReportCreateIn(BaseModel):
+    workspace_id: int | None = None
+    link_id: int | None = None
+    format: ReportFormat = "csv"
+
+
+class ReportOut(BaseModel):
+    id: int
+    workspace_id: int | None = None
+    link_id: int | None = None
+    format: ReportFormat
+    status: ReportStatus
+    attempts: int = 0
+    download_url: str | None = None
+    error: str | None = None
+    created_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    expires_at: datetime | None = None
+
+
+class NotificationOut(BaseModel):
+    id: int
+    type: str
+    link_id: int | None = None
+    title: str
+    message: str
+    read_at: datetime | None = None
+    created_at: datetime
+
+
+class NotificationPageOut(PageOut[NotificationOut]):
+    unread_count: int = 0
+
+
+class AuditLogOut(BaseModel):
+    id: int
+    actor_id: int
+    target_user_id: int | None = None
+    link_id: int | None = None
+    event_id: str
+    action: str
+    details: str | None = None
+    created_at: datetime
