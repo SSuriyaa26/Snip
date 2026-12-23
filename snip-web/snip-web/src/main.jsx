@@ -22,12 +22,13 @@ function Shell(){
   const showWsBox=!inAdmin&&wsList.length>0&&['/links','/people','/trash'].some(p=>loc.pathname.startsWith(p))
   const unread=notifs.data?.unread_count??0
   const nav=inAdmin
-    ?[['/admin','Users'],['/workspaces','Workspaces']]
+    ?[['/admin','Users'],['/admin/audit','Audit log'],['/workspaces','Workspaces']]
     :[
       ['/workspaces','Workspaces'],
       ['/links','Links'],
       ...(coord&&ws?[[`/people/${ws}`,'People']]:[]),
       u.role==='viewer'?['/shared','Shared with me']:['/trash','Trash'],
+      ['/reports','Reports'],
       ['/notifications',<>Notifications {unread>0&&<span className="badge">{unread}</span>}</>],
       ...(admin?[['/admin','Admin console']]:[]),
     ]
@@ -42,7 +43,7 @@ function Shell(){
           {wsList.map(w=><option key={w.id} value={w.id}>{w.name}</option>)}
         </select>
       </div>}
-      {nav.map(([to,t])=><NavLink className={({isActive})=>`nav-item${isActive?' active':''}`} key={to} to={to}>{t}</NavLink>)}
+      {nav.map(([to,t])=><NavLink className={({isActive})=>`nav-item${isActive?' active':''}`} key={to} to={to} end={to==='/admin'}>{t}</NavLink>)}
       <div className="nav-foot">
         <div><b>{u.name}</b><br/><span className="sub" style={inAdmin?{color:'#94a3b8'}:undefined}>{cap(u.role)}</span></div>
         <button type="button" className="signout-btn" onClick={()=>api('/auth/signout','POST').finally(()=>{clearToken();location.assign('/signin')})}>Sign out</button>
@@ -50,12 +51,14 @@ function Shell(){
     </nav>
     <main><Routes>
       {admin&&<Route path="admin" element={<P.Admin/>}/>}
+      {admin&&<Route path="admin/audit" element={<P.AuditLog/>}/>}
       <Route path="workspaces" element={<P.Workspaces pick={setWs}/>}/>
       {coord&&<Route path="workspaces/new" element={<P.NewWorkspace pick={setWs} reloadSpaces={spaces.reload}/>}/>}
       <Route path="links" element={<P.Links ws={ws} spaces={wsList}/>}/>
       <Route path="links/:id" element={<P.LinkDetail/>}/>
       {coord&&<Route path="people/:ws" element={<P.People spaces={wsList}/>}/>}
       {u.role==='viewer'?<Route path="shared" element={<P.Shared/>}/>:<Route path="trash" element={<P.Trash ws={ws}/>}/>}
+      <Route path="reports" element={<P.Reports ws={ws} spaces={wsList}/>}/>
       <Route path="notifications" element={<P.Notifications poll={notifs}/>}/>
       <Route path="*" element={<Navigate to={admin?'/admin':'/workspaces'} replace/>}/>
     </Routes></main>

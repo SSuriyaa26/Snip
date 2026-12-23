@@ -1,10 +1,64 @@
 import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { api, apiBlob } from './api'
+import { api, apiBlob, apiDownload } from './api'
 import { Modal, Pager, State, Table, cap, fmt, useData, useUser } from './ui'
 
 const coord = u => u.role === 'coordinator' || u.role === 'admin'
 const canEdit = (u, l) => coord(u) || (u.role === 'member' && l.owner_id === u.id)
+
+function dayKey(d) {
+  return d.toISOString().slice(0, 10)
+}
+
+function summarizeClicks(items, totalClicks) {
+  const today = new Date()
+  const days = []
+  const counts = {}
+  for (let i = 29; i >= 0; i--) {
+    const dt = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - i))
+    const k = dayKey(dt)
+    days.push({ date: k, count: 0 })
+    counts[k] = 0
+  }
+  const visitors = new Set()
+  const sources = {}
+  let clicks30d = 0
+  for (const c of items) {
+    if (c.ip_hash) visitors.add(c.ip_hash)
+    let src = 'Direct'
+    if (c.referrer) {
+      try { src = new URL(c.referrer).hostname.replace(/^www\./, '') || c.referrer }
+      catch { src = c.referrer }
+    }
+    sources[src] = (sources[src] || 0) + 1
+    if (c.timestamp) {
+      const k = new Date(c.timestamp).toISOString().slice(0, 10)
+      if (k in counts) {
+        counts[k] += 1
+        clicks30d += 1
+      }
+    }
+  }
+  for (const d of days) d.count = counts[d.date]
+  const maxDay = Math.max(1, ...days.map(d => d.count))
+  let topSource = '—'
+  let topCount = 0
+  for (const [k, v] of Object.entries(sources)) {
+    if (v > topCount) { topSource = k; topCount = v }
+  }
+  const partial = totalClicks > items.length
+  return { days, maxDay, clicks30d, uniqueVisitors: visitors.size, topSource, partial }
+}
+
+function parseDetails(raw) {
+  if (!raw) return '—'
+  try {
+    const obj = JSON.parse(raw)
+    return Object.entries(obj).map(([k, v]) => `${k}: ${v ?? 'none'}`).join(' · ')
+  } catch {
+    return raw
+  }
+}
 
 export function Workspaces({ pick }) {
   const [page, setPage] = useState(1)
@@ -89,16 +143,17 @@ export function NewWorkspace({ pick, reloadSpaces }) {
 
 export function Links({ ws, spaces }) {
   const [page, setPage] = useState(1)
-  useEffect(() => setPage(1), [ws])
-  const u = useUser(), q = useData(ws ? `/links?workspace_id=${ws}&page=${page}` : `/links?page=${page}`)
+  useEffect(() => { setPage(1); setSelected([]) }, [ws])
+  const u = useUser(), nav = useNavigate(), q = useData(ws ? `/links?workspace_id=${ws}&page=${page}` : `/links?page=${page}`)
   useEffect(() => {
     const onFocus = () => q.reload()
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
   }, [ws, page])
   const space = spaces?.find(x => x.id === ws)
-  const [search, setSearch] = useState(''), [tab, setTab] = useState('all')
+  const [search, setSearch] = useState(''), [tab, setTab] = useState('all'), [selected, setSelected] = useState([])
   const [dest, setDest] = useState(''), [name, setName] = useState(''), [title, setTitle] = useState(''), [err, setErr] = useState(''), [busy, setBusy] = useState(false)
+  const [exportMsg, setExportMsg] = useState('')
 
   async function create(e) {
     e.preventDefault(); setErr(''); setBusy(true)
@@ -109,15 +164,35 @@ export function Links({ ws, spaces }) {
   }
   async function remove(l) {
     if (!confirm(`Move /${l.code} to Trash? Redirects stop immediately.`)) return
-    try { await api(`/links/${l.id}`, 'DELETE'); q.reload() } catch (ex) { alert(ex.message) }
+    try { await api(`/links/${l.id}`, 'DELETE'); setSelected(s => s.filter(x => x !== l.id)); q.reload() } catch (ex) { alert(ex.message) }
+  }
+  async function bulkTrash() {
+    if (!selected.length) return
+    if (!confirm(`Move ${selected.length} selected link(s) to Trash? Redirects stop immediately.`)) return
+    setBusy(true)
+    try {
+      await Promise.all(selected.map(id => api(`/links/${id}`, 'DELETE')))
+      setSelected([])
+      q.reload()
+    } catch (ex) { alert(ex.message) } finally { setBusy(false) }
+  }
+  async function exportCsv() {
+    try {
+      const r = await api('/reports', 'POST', { workspace_id: ws ?? null, format: 'csv' })
+      setExportMsg(`Report #${r.id} queued.`)
+    } catch (ex) { alert(ex.message) }
   }
 
   return <>
     <div className="head">
       <div><h1>Links</h1><span className="sub">{space ? `${space.name} · ` : ''}{q.data ? `${q.data.total ?? q.data.length} links` : 'Loading…'}</span></div>
-      <input className="compact" style={{ width: 240 }} aria-label="Search" placeholder="Search titles, URLs, short code" value={search} onChange={e => setSearch(e.target.value)} />
+      <div className="row">
+        <input className="compact" style={{ width: 240 }} aria-label="Search" placeholder="Search titles, URLs, short code" value={search} onChange={e => setSearch(e.target.value)} />
+        <button type="button" onClick={exportCsv}>Export CSV</button>
+      </div>
     </div>
-    {u.role === 'viewer' && <div className="banner">You have <b>view access</b>. You can inspect link details and open redirects.</div>}
+    {exportMsg && <div className="banner row" style={{ justifyContent: 'space-between' }}><span>{exportMsg} Download will be available once processing finishes.</span><button type="button" className="primary" onClick={() => nav('/reports')}>Open Reports &rarr;</button></div>}
+    {u.role === 'viewer' && <div className="banner">You have <b>view access</b>. You can browse, search and export.</div>}
     {u.role !== 'viewer' && ws && <div className="card">
       <form onSubmit={create} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div className="row" style={{ alignItems: 'flex-end' }}>
@@ -132,21 +207,43 @@ export function Links({ ws, spaces }) {
     {u.role !== 'viewer' && !ws && <div className="banner">Create or join a workspace first to create links.</div>}
     <State q={q}>{d => {
       const list = d.items ?? d
-      const matches = list.filter(l => ((l.title || '') + l.code + l.destination_url).toLowerCase().includes(search.toLowerCase()))
-      const rows = tab === 'mine' ? matches.filter(l => l.owner_id === u.id) : matches
+      const matches = list.filter(l => ((l.title || '') + l.code + l.destination_url + (l.owner || '')).toLowerCase().includes(search.toLowerCase()))
+      const rows = tab === 'mine'
+        ? matches.filter(l => l.owner_id === u.id)
+        : tab === 'disabled'
+          ? matches.filter(l => l.owner_status === 'disabled')
+          : matches
       const mineCount = list.filter(l => l.owner_id === u.id).length
+      const disabledCount = list.filter(l => l.owner_status === 'disabled').length
+      const allVisibleSelected = coord(u) && rows.length > 0 && rows.every(r => selected.includes(r.id))
+      const toggleAll = () => setSelected(allVisibleSelected ? [] : rows.map(r => r.id))
+      const toggleOne = id => setSelected(s => s.includes(id) ? s.filter(x => x !== id) : [...s, id])
       return <>
         <div className="row">
           <button type="button" className={tab === 'all' ? 'primary' : ''} onClick={() => setTab('all')}>All &middot; {d.total ?? list.length}</button>
           {u.role !== 'viewer' && <button type="button" className={tab === 'mine' ? 'primary' : ''} onClick={() => setTab('mine')}>Created by me &middot; {mineCount}</button>}
+          {coord(u) && <button type="button" className={tab === 'disabled' ? 'primary' : ''} onClick={() => setTab('disabled')}>Owner disabled &middot; {disabledCount}</button>}
+          {u.role === 'member' && <Link className="btn" to="/trash">My trash</Link>}
         </div>
-        <Table head={['SHORT LINK', 'TITLE & DESTINATION', 'CLICKS', 'OWNER', 'CREATED / EDITED', '']}
+        {coord(u) && selected.length > 0 && <div className="banner row" style={{ justifyContent: 'space-between' }}>
+          <span><b>{selected.length}</b> selected</span>
+          <div className="row">
+            <button type="button" onClick={() => setSelected([])}>Clear</button>
+            <button type="button" className="danger" disabled={busy} onClick={bulkTrash}>Move to trash</button>
+          </div>
+        </div>}
+        <Table
+          head={[
+            ...(coord(u) ? [<input type="checkbox" aria-label="Select all links" checked={allVisibleSelected} onChange={toggleAll} />] : []),
+            'SHORT LINK', 'TITLE & DESTINATION', 'CLICKS', 'OWNER', 'CREATED / EDITED', ''
+          ]}
           rowClass={i => u.role === 'member' && rows[i]?.owner_id === u.id ? 'row-mine' : ''}
           rows={rows.map(l => [
+            ...(coord(u) ? [<input type="checkbox" aria-label={`Select /${l.code}`} checked={selected.includes(l.id)} onChange={() => toggleOne(l.id)} />] : []),
             <div className="row" style={{ gap: 6 }}><Link className="mono" to={`/links/${l.id}`}>/{l.code}</Link><a className="sub" href={`/api/${l.code}`} target="_blank" rel="noreferrer" title="Test redirect" onClick={() => setTimeout(q.reload, 600)}>&#8599;</a></div>,
             <><b>{l.title || l.code}</b><span className="sub url-sub">{l.destination_url}</span></>,
             <b>{l.click_count ?? 0}</b>,
-            <>{l.owner}{l.owner_id === u.id && <b className="ok-text"> you</b>}{l.owner_status === 'disabled' && <span style={{ color: '#92400e' }}> &middot; disabled</span>}</>,
+            <>{l.owner}{l.owner_id === u.id && <b className="ok-text"> you</b>}{l.owner_status === 'disabled' && <span className="pill warn" style={{ marginLeft: 6 }}>disabled</span>}</>,
             <span className="sub">{fmt(l.created_at)}{l.updated_at && l.updated_at !== l.created_at && <><br />edited {fmt(l.updated_at)}</>}</span>,
             canEdit(u, l)
               ? <div className="row"><Link className="btn" to={`/links/${l.id}`}>Edit</Link><button className="danger" onClick={() => remove(l)}>Delete</button></div>
@@ -163,12 +260,14 @@ export function LinkDetail() {
   const [clickPage, setClickPage] = useState(1)
   useEffect(() => setClickPage(1), [id])
   const clicks = useData(`/links/${id}/clicks?page=${clickPage}`)
+  const chartClicks = useData(`/links/${id}/clicks?page=1&page_size=100`)
   const shares = useData(u.role === 'viewer' ? '/none' : `/links/${id}/shares`)
+  const audit = useData(u.role === 'viewer' ? '/none' : `/audit?link_id=${id}&page_size=20`)
   const viewers = useData(u.role === 'viewer' ? '/none' : '/users?role=viewer&page_size=100')
-  const [dest, setDest] = useState(null), [title, setTitle] = useState(null), [err, setErr] = useState(''), [msg, setMsg] = useState(''), [busy, setBusy] = useState(false), [shareOpen, setShareOpen] = useState(false), [qrUrl, setQrUrl] = useState('')
+  const [dest, setDest] = useState(null), [title, setTitle] = useState(null), [err, setErr] = useState(''), [msg, setMsg] = useState(''), [busy, setBusy] = useState(false), [shareOpen, setShareOpen] = useState(false), [qrUrl, setQrUrl] = useState(''), [exportMsg, setExportMsg] = useState('')
 
   useEffect(() => {
-    const onFocus = () => { q.reload(); clicks.reload() }
+    const onFocus = () => { q.reload(); clicks.reload(); chartClicks.reload() }
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
   }, [id, clickPage])
@@ -188,6 +287,13 @@ export function LinkDetail() {
     } catch (ex) { alert(ex.message) }
   }
 
+  async function exportCsv(linkId) {
+    try {
+      const r = await api('/reports', 'POST', { link_id: linkId, format: 'csv' })
+      setExportMsg(`Report #${r.id} queued.`)
+    } catch (ex) { alert(ex.message) }
+  }
+
   async function save(e, l) {
     e.preventDefault(); setErr(''); setMsg(''); setBusy(true)
     try {
@@ -203,78 +309,127 @@ export function LinkDetail() {
     try { await api(`/links/${id}/shares/${uid}`, 'DELETE'); shares.reload() } catch (ex) { alert(ex.message) }
   }
 
-  return <State q={q}>{l => <>
-    <Link to={u.role === 'viewer' ? '/shared' : '/links'}>&larr; {u.role === 'viewer' ? 'Back' : 'Links'}</Link>
-    <div className="head">
-      <div><h1>{l.title || l.code}</h1><span className="sub mono">/{l.code} &rarr; {l.destination_url}</span></div>
-      <div className="row">
-        {canEdit(u, l) && <button className="primary" onClick={() => setShareOpen(true)}>Share with viewer</button>}
-        <a className="btn" href={`/api/${l.code}`} target="_blank" rel="noreferrer" onClick={() => setTimeout(() => { q.reload(); clicks.reload() }, 600)}>Open redirect &rarr;</a>
-        {canEdit(u, l) && <button className="danger" onClick={() => remove(l)}>Delete</button>}
-      </div>
-    </div>
-    <div className="card">
-      <b>Link details</b>
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(180px,1fr))', gap: 12, marginTop: 12 }}>
-        <div><span className="sub">Short code</span><br /><b className="mono">/{l.code}</b></div>
-        <div><span className="sub">Clicks</span><br /><b>{clicks.data?.click_count ?? l.click_count ?? 0}</b></div>
-        <div><span className="sub">Workspace</span><br /><b>{l.workspace_name || '-'}</b></div>
-        <div><span className="sub">Owner</span><br /><b>{l.owner}</b></div>
-        <div><span className="sub">Created at</span><br /><span>{fmt(l.created_at)}</span></div>
-        <div><span className="sub">Last edited</span><br /><span>{fmt(l.updated_at)}</span></div>
-      </div>
-    </div>
-    <div className="card">
-      <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-        <b>Clicks ({clicks.data?.click_count ?? l.click_count ?? 0})</b>
-        <button type="button" onClick={() => { q.reload(); clicks.reload() }}>Refresh</button>
-      </div>
-      <State q={clicks}>{cd => <>
-        <Table head={['TIMESTAMP', 'REFERRER', 'IP HASH']}
-          rows={(cd.items ?? []).map(c => [
-            <span className="sub">{fmt(c.timestamp)}</span>,
-            c.referrer ? <span className="url-sub" title={c.referrer}>{c.referrer}</span> : <span className="sub">Direct / none</span>,
-            <span className="mono sub" title={c.ip_hash}>{c.ip_hash.slice(0, 12)}&hellip;</span>
-          ])} />
-        <Pager data={cd} page={clickPage} onPage={setClickPage} />
-      </>}</State>
-    </div>
-    <div className="card">
-      <b>QR code</b>
-      <div className="row" style={{ marginTop: 12 }}>
-        {qrUrl && <img width="144" height="144" style={{ border: '1px solid #e2e8f0', borderRadius: 10, padding: 6 }} src={qrUrl} alt={`QR code for snip.to/${l.code}`} />}
-        <div style={{ flex: 1, minWidth: 200, display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div className="row">
-            <button type="button" onClick={downloadQr}>Download PNG</button>
-          </div>
-          <span className="sub">Stored in MinIO for <span className="mono">{l.short_url}</span> (the short URL), not the destination &mdash; changing the destination keeps this QR working.</span>
+  return <State q={q}>{l => {
+    const summary = summarizeClicks(chartClicks.data?.items ?? [], chartClicks.data?.click_count ?? l.click_count ?? 0)
+    const editable = canEdit(u, l)
+    return <>
+      <Link to={u.role === 'viewer' ? '/shared' : '/links'}>&larr; {u.role === 'viewer' ? 'Back' : 'Links'}</Link>
+      <div className="head">
+        <div>
+          <h1>{l.title || l.code}</h1>
+          <span className="sub mono">/{l.code} &rarr; {l.destination_url} &middot; owner <b>{l.owner_id === u.id ? 'you' : l.owner}</b></span>
+        </div>
+        <div className="row">
+          {editable && <button className="primary" onClick={() => setShareOpen(true)}>Share stats</button>}
+          <button type="button" onClick={() => exportCsv(l.id)}>Export CSV</button>
+          <a className="btn" href={`/api/${l.code}`} target="_blank" rel="noreferrer" onClick={() => setTimeout(() => { q.reload(); clicks.reload(); chartClicks.reload() }, 600)}>Open redirect &rarr;</a>
+          {editable && <button className="danger" onClick={() => remove(l)}>Delete</button>}
         </div>
       </div>
-    </div>
-    {u.role !== 'viewer' && <div className="card">
-      <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-        <b>Shared with viewers</b>
-        {canEdit(u, l) && <button onClick={() => setShareOpen(true)}>+ Share</button>}
+      {exportMsg && <div className="banner row" style={{ justifyContent: 'space-between' }}><span>{exportMsg}</span><button type="button" className="primary" onClick={() => nav('/reports')}>Open Reports &rarr;</button></div>}
+      {coord(u) && l.owner_id !== u.id && <div className="banner">You&rsquo;re a {cap(u.role).toLowerCase()}, so you can edit this link even though {l.owner} owns it.</div>}
+      {u.role === 'member' && l.owner_id !== u.id && <div className="banner"><b>Owned by {l.owner}.</b> You can see stats but not edit, delete or see its activity. Ask {l.owner} or a coordinator for changes.</div>}
+      <div className="stat-grid">
+        <div className="card">
+          <span className="sub">Clicks &middot; 30 days{summary.partial ? ' (latest 100)' : ''}</span>
+          <div className="big">{summary.partial ? `${summary.clicks30d}+` : summary.clicks30d}</div>
+        </div>
+        <div className="card">
+          <span className="sub">Unique visitors{summary.partial ? ' (latest 100)' : ''}</span>
+          <div className="big">{summary.uniqueVisitors}</div>
+        </div>
+        <div className="card">
+          <span className="sub">Top source</span>
+          <div className="big" style={{ fontSize: 22 }}>{summary.topSource}</div>
+        </div>
+        <div className="card">
+          <span className="sub">Total clicks</span>
+          <div className="big">{clicks.data?.click_count ?? l.click_count ?? 0}</div>
+        </div>
       </div>
-      <State q={shares}>{list => list.length
-        ? <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>{list.map(sh => <div className="row" key={sh.user_id} style={{ justifyContent: 'space-between' }}>
-          <div><b>{sh.name}</b> <span className="sub">{sh.email} &middot; {sh.expires_at ? `until ${sh.expires_at.slice(0, 10)}` : 'no end date'}</span></div>
-          {canEdit(u, l) && <button className="danger" onClick={() => unshare(sh.user_id)}>Remove</button>}
-        </div>)}</div>
-        : <span className="sub">Not shared individually with any viewer yet.</span>}</State>
-    </div>}
-    {canEdit(u, l) && <div className="card">
-      <h2>Change destination (short URL stays /{l.code})</h2>
-      <form onSubmit={e => save(e, l)} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <label className="field">Destination URL<input type="url" required value={dest ?? l.destination_url} onChange={e => setDest(e.target.value)} /></label>
-        <label className="field">Title<input value={title ?? (l.title || '')} onChange={e => setTitle(e.target.value)} /></label>
-        {err && <p className="error">{err}</p>}
-        {msg && <span className="sub ok-text">{msg}</span>}
-        <div className="row"><button className="primary" disabled={busy}>{busy ? 'Saving…' : 'Save changes'}</button></div>
-      </form>
-    </div>}
-    {shareOpen && <ShareModal link={l} viewers={viewers} shares={shares} onClose={() => setShareOpen(false)} />}
-  </>}</State>
+      <div className="card">
+        <div className="row" style={{ justifyContent: 'space-between' }}>
+          <b>Clicks per day (last 30 days)</b>
+          <span className="sub">{l.workspace_name || '-'} &middot; Created {fmt(l.created_at)}</span>
+        </div>
+        <div className="chart">
+          {summary.days.map(d => <div
+            key={d.date}
+            className={`chart-bar${d.count > 0 && d.count >= summary.maxDay * 0.75 ? ' peak' : ''}`}
+            style={{ height: `${d.count === 0 ? 3 : Math.max(8, Math.round((d.count / summary.maxDay) * 100))}%` }}
+            title={`${d.date}: ${d.count} click(s)`}
+          />)}
+        </div>
+        <div className="chart-labels sub">
+          <span>{summary.days[0]?.date}</span>
+          <span>{summary.days[summary.days.length - 1]?.date}</span>
+        </div>
+      </div>
+      <div className="card">
+        <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+          <b>Clicks ({clicks.data?.click_count ?? l.click_count ?? 0})</b>
+          <button type="button" onClick={() => { q.reload(); clicks.reload(); chartClicks.reload() }}>Refresh</button>
+        </div>
+        <State q={clicks}>{cd => <>
+          <Table head={['TIMESTAMP', 'REFERRER', 'IP HASH']}
+            rows={(cd.items ?? []).map(c => [
+              <span className="sub">{fmt(c.timestamp)}</span>,
+              c.referrer ? <span className="url-sub" title={c.referrer}>{c.referrer}</span> : <span className="sub">Direct / none</span>,
+              <span className="mono sub" title={c.ip_hash}>{c.ip_hash.slice(0, 12)}&hellip;</span>
+            ])} />
+          <Pager data={cd} page={clickPage} onPage={setClickPage} />
+        </>}</State>
+      </div>
+      <div className="card">
+        <b>QR code</b>
+        <div className="row" style={{ marginTop: 12 }}>
+          {qrUrl && <img width="144" height="144" style={{ border: '1px solid #e2e8f0', borderRadius: 10, padding: 6 }} src={qrUrl} alt={`QR code for snip.to/${l.code}`} />}
+          <div style={{ flex: 1, minWidth: 200, display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div className="row">
+              <button type="button" onClick={downloadQr}>Download PNG</button>
+            </div>
+            <span className="sub">Stored in MinIO for <span className="mono">{l.short_url}</span> (the short URL), not the destination &mdash; changing the destination keeps this QR working.</span>
+          </div>
+        </div>
+      </div>
+      {u.role !== 'viewer' && <div className="card">
+        <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+          <b>Who can see this link</b>
+          {editable && <button onClick={() => setShareOpen(true)}>+ Share with a viewer</button>}
+        </div>
+        <p className="sub">Through the workspace: everyone in <b>{l.workspace_name || 'this workspace'}</b>.</p>
+        <State q={shares}>{list => list.length
+          ? <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>{list.map(sh => <div className="row" key={sh.user_id} style={{ justifyContent: 'space-between' }}>
+            <div><b>{sh.name}</b> <span className="sub">{sh.email} &middot; {sh.expires_at ? `until ${sh.expires_at.slice(0, 10)}` : 'no end date'}</span></div>
+            {editable && <button className="danger" onClick={() => unshare(sh.user_id)}>Remove</button>}
+          </div>)}</div>
+          : <span className="sub">Not shared individually with any viewer yet.</span>}</State>
+      </div>}
+      {editable && <div className="card">
+        <b style={{ display: 'block', marginBottom: 8 }}>Activity</b>
+        <State q={audit}>{ad => {
+          const entries = ad.items ?? []
+          return <Table head={['WHEN', 'ACTION', 'DETAILS']} rows={entries.map(a => [
+            <span className="sub">{fmt(a.created_at)}</span>,
+            <span className="pill">{a.action}</span>,
+            <span className="sub">{parseDetails(a.details)}</span>
+          ])} />
+        }}</State>
+      </div>}
+      {u.role === 'viewer' && <div className="banner">Activity history is visible to the link&rsquo;s owner and coordinators.</div>}
+      {editable && <div className="card">
+        <h2>Change destination (short URL stays /{l.code})</h2>
+        <form onSubmit={e => save(e, l)} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <label className="field">Destination URL<input type="url" required value={dest ?? l.destination_url} onChange={e => setDest(e.target.value)} /></label>
+          <label className="field">Title<input value={title ?? (l.title || '')} onChange={e => setTitle(e.target.value)} /></label>
+          {err && <p className="error">{err}</p>}
+          {msg && <span className="sub ok-text">{msg}</span>}
+          <div className="row"><button className="primary" disabled={busy}>{busy ? 'Saving…' : 'Save changes'}</button></div>
+        </form>
+      </div>}
+      {shareOpen && <ShareModal link={l} viewers={viewers} shares={shares} onClose={() => setShareOpen(false)} />}
+    </>
+  }}</State>
 }
 
 function ShareModal({ link, viewers, shares, onClose }) {
@@ -322,9 +477,20 @@ function ShareModal({ link, viewers, shares, onClose }) {
 
 export function Shared() {
   const [page, setPage] = useState(1)
-  const q = useData(`/links/shared?page=${page}`, 5000)
+  const nav = useNavigate(), q = useData(`/links/shared?page=${page}`, 5000)
+  const [exportMsg, setExportMsg] = useState('')
+  async function exportCsv() {
+    try {
+      const r = await api('/reports', 'POST', { format: 'csv' })
+      setExportMsg(`Report #${r.id} queued.`)
+    } catch (ex) { alert(ex.message) }
+  }
   return <>
-    <div className="head"><div><h1>Shared with me</h1><span className="sub">Single links shared with you from workspaces you&rsquo;re not in.</span></div></div>
+    <div className="head">
+      <div><h1>Shared with me</h1><span className="sub">Single links shared with you from workspaces you&rsquo;re not in.</span></div>
+      <button type="button" onClick={exportCsv}>Export CSV</button>
+    </div>
+    {exportMsg && <div className="banner row" style={{ justifyContent: 'space-between' }}><span>{exportMsg}</span><button type="button" className="primary" onClick={() => nav('/reports')}>Open Reports &rarr;</button></div>}
     <div className="banner">You see these shared links only. The rest of their workspace stays private. Access ends on the date shown.</div>
     <State q={q}>{d => {
       const list = d.items ?? d
@@ -336,6 +502,115 @@ export function Shared() {
           l.owner,
           <b>{l.click_count ?? 0}</b>,
           l.expires_at ? `until ${l.expires_at.slice(0, 10)}` : 'no end date'
+        ])} />
+        <Pager data={d} page={page} onPage={setPage} />
+      </>
+    }}</State>
+  </>
+}
+
+export function Reports({ ws, spaces }) {
+  const [page, setPage] = useState(1)
+  const [wsId, setWsId] = useState(ws ? String(ws) : '')
+  const [linkId, setLinkId] = useState('')
+  const [format, setFormat] = useState('csv')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+
+  const linksQuery = useData(wsId ? `/links?workspace_id=${wsId}&page_size=100` : '/links?page_size=100')
+  const q = useData(`/reports?page=${page}`, 3000)
+
+  const spaceNames = Object.fromEntries((spaces || []).map(s => [s.id, s.name]))
+  const linkList = linksQuery.data?.items ?? []
+
+  async function generate(e) {
+    e.preventDefault(); setErr(''); setBusy(true)
+    try {
+      await api('/reports', 'POST', {
+        workspace_id: wsId ? Number(wsId) : null,
+        link_id: linkId ? Number(linkId) : null,
+        format,
+      })
+      setPage(1)
+      q.reload()
+    } catch (ex) { setErr(ex.message) } finally { setBusy(false) }
+  }
+
+  async function retryReport(r) {
+    setErr('')
+    try {
+      await api('/reports', 'POST', {
+        workspace_id: r.workspace_id,
+        link_id: r.link_id,
+        format: r.format,
+      })
+      q.reload()
+    } catch (ex) { setErr(ex.message) }
+  }
+
+  async function download(r) {
+    try {
+      await apiDownload(`/reports/${r.id}/download`, `snip-report-${r.id}.${r.format}`)
+    } catch (ex) { alert(ex.message) }
+  }
+
+  const statusPill = r => {
+    if (r.status === 'ready') return <span className="pill ok">Ready</span>
+    if (r.status === 'failed') return <span className="pill danger" title={r.error || 'Failed'}>Failed · {r.attempts}×</span>
+    if (r.status === 'running') return <span className="pill">Running</span>
+    return <span className="pill warn">Queued</span>
+  }
+
+  return <>
+    <div className="head">
+      <div><h1>Reports</h1><span className="sub">Click analytics as CSV or JSON. Built in the background &mdash; you can leave this page.</span></div>
+      <button type="button" onClick={q.reload}>Refresh</button>
+    </div>
+    <div className="banner">Reports are generated asynchronously in the background. Download links expire after 7 days.</div>
+    <div className="card">
+      <b style={{ display: 'block', marginBottom: 12 }}>New report</b>
+      <form onSubmit={generate} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div className="row" style={{ alignItems: 'flex-end' }}>
+          <label className="field">Workspace
+            <select value={wsId} onChange={e => { setWsId(e.target.value); setLinkId('') }}>
+              <option value="">All accessible workspaces</option>
+              {(spaces || []).map(s => <option key={s.id} value={String(s.id)}>{s.name}</option>)}
+            </select>
+          </label>
+          <label className="field">Link (optional)
+            <select value={linkId} onChange={e => setLinkId(e.target.value)}>
+              <option value="">All links in scope</option>
+              {linkList.map(l => <option key={l.id} value={String(l.id)}>/{l.code}{l.title ? ` · ${l.title}` : ''}</option>)}
+            </select>
+          </label>
+          <label className="field">Format
+            <select value={format} onChange={e => setFormat(e.target.value)}>
+              <option value="csv">CSV</option>
+              <option value="json">JSON</option>
+            </select>
+          </label>
+          <button className="primary" disabled={busy}>{busy ? 'Queueing…' : 'Generate report'}</button>
+        </div>
+        {err && <p className="error">{err}</p>}
+      </form>
+    </div>
+    <State q={q}>{d => {
+      const list = d.items ?? []
+      return <>
+        <Table head={['REPORT', 'FORMAT', 'STATUS', 'REQUESTED', '']} rows={list.map(r => [
+          <>
+            <b>#{r.id} &middot; {r.workspace_id ? (spaceNames[r.workspace_id] || `Workspace #${r.workspace_id}`) : 'All workspaces'}</b>
+            <span className="sub" style={{ display: 'block' }}>{r.link_id ? `Link #${r.link_id}` : 'All active links'}</span>
+            {r.error && <span className="error" style={{ display: 'block' }}>{r.error}</span>}
+          </>,
+          <span className="pill">{r.format.toUpperCase()}</span>,
+          statusPill(r),
+          <span className="sub">{fmt(r.created_at)}{r.expires_at ? <><br />expires {r.expires_at.slice(0, 10)}</> : ''}</span>,
+          r.status === 'ready'
+            ? <button type="button" className="primary" onClick={() => download(r)}>Download</button>
+            : r.status === 'failed'
+              ? <button type="button" onClick={() => retryReport(r)}>Try again</button>
+              : <span className="sub">Processing…</span>
         ])} />
         <Pager data={d} page={page} onPage={setPage} />
       </>
@@ -537,5 +812,40 @@ export function Admin() {
         await api(`/users/${modal.user.id}/disable`, 'POST', { reason: reason.trim() || 'Disabled by admin' }); q.reload(); setModal(null)
       })}>Disable user</button></div>
     </Modal>}
+  </>
+}
+
+export function AuditLog() {
+  const u = useUser()
+  const [page, setPage] = useState(1)
+  const [action, setAction] = useState('')
+  const [linkId, setLinkId] = useState('')
+  const params = new URLSearchParams({ page: String(page), page_size: '20' })
+  if (action.trim()) params.set('action', action.trim())
+  if (linkId.trim() && /^\d+$/.test(linkId.trim())) params.set('link_id', linkId.trim())
+  const q = useData(`/audit?${params.toString()}`)
+
+  return <>
+    <div className="head">
+      <div><h1>Audit log</h1><span className="sub">Recorded events across {u.tenant_name}.</span></div>
+      <div className="row">
+        <input className="compact" style={{ width: 170 }} aria-label="Filter by action" placeholder="Action (e.g. link.shared)" value={action} onChange={e => { setAction(e.target.value); setPage(1) }} />
+        <input className="compact" style={{ width: 120 }} aria-label="Filter by link ID" placeholder="Link ID" value={linkId} onChange={e => { setLinkId(e.target.value); setPage(1) }} />
+        <button type="button" onClick={q.reload}>Refresh</button>
+      </div>
+    </div>
+    <State q={q}>{d => {
+      const list = d.items ?? []
+      return <>
+        <Table head={['WHEN', 'ACTION', 'ACTOR', 'TARGET / LINK', 'DETAILS']} rows={list.map(a => [
+          <span className="sub">{fmt(a.created_at)}</span>,
+          <span className="pill">{a.action}</span>,
+          <span>User #{a.actor_id}</span>,
+          <span className="sub">{a.target_user_id ? `User #${a.target_user_id}` : '—'}{a.link_id ? <> &middot; <Link to={`/links/${a.link_id}`}>Link #{a.link_id}</Link></> : ''}</span>,
+          <span className="sub">{parseDetails(a.details)}</span>
+        ])} />
+        <Pager data={d} page={page} onPage={setPage} />
+      </>
+    }}</State>
   </>
 }

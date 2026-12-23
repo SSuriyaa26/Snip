@@ -37,3 +37,14 @@ export async function apiBlob(path){
   if(!r.ok)throw new Error(`Request failed (${r.status})`)
   return URL.createObjectURL(await r.blob())
 }
+
+export async function apiDownload(path, filename){
+  const url=await apiBlob(path)
+  const a=document.createElement('a')
+  a.href=url
+  a.download=filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(()=>URL.revokeObjectURL(url), 1000)
+}
