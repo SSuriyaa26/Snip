@@ -1,7 +1,3 @@
-import base64
-import hashlib
-import secrets
-from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from urllib.parse import urlencode
 
@@ -11,7 +7,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from .config import settings
-from .models import OAuthState
+from .google_auth import consume_oauth_state, create_pkce_state, exchange_auth_code
 
 DISCOVERY_URL = "https://accounts.google.com/.well-known/openid-configuration"
 VALID_ISSUERS = {"https://accounts.google.com", "accounts.google.com"}
@@ -26,21 +22,8 @@ def oidc_config() -> tuple[dict, jwt.PyJWKClient]:
 
 
 def start_login(db: Session) -> str:
-    oidc, _ = oidc_config()
-    state = secrets.token_urlsafe(32)
-    nonce = secrets.token_urlsafe(32)
-    verifier = secrets.token_urlsafe(64)
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
-
-    db.add(OAuthState(
-        provider="google",
-        state_hash=hashlib.sha256(state.encode()).hexdigest(),
-        nonce=nonce,
-        code_verifier=verifier,
-        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-    ))
-    db.commit()
-
+    cfg, _ = oidc_config()
+    state, nonce, challenge = create_pkce_state(db, "google", include_nonce=True)
     params = {
         "response_type": "code",
         "client_id": settings.google_client_id,
@@ -52,39 +35,24 @@ def start_login(db: Session) -> str:
         "code_challenge_method": "S256",
         "prompt": "select_account",
     }
-    return f"{oidc['authorization_endpoint']}?{urlencode(params)}"
+    return f"{cfg['authorization_endpoint']}?{urlencode(params)}"
 
 
 def verify_callback(db: Session, code: str, state: str) -> dict:
-    oidc, jwks_client = oidc_config()
-    now = datetime.now(timezone.utc)
-    state_hash = hashlib.sha256(state.encode()).hexdigest()
-    row = db.query(OAuthState).filter(
-        OAuthState.provider == "google",
-        OAuthState.state_hash == state_hash,
-        OAuthState.used_at.is_(None),
-    ).first()
-    if row is None or row.expires_at < now:
-        raise HTTPException(400, "Invalid or expired state")
-    row.used_at = now
-    db.commit()
-    resp = requests.post(oidc["token_endpoint"], data={
-        "grant_type": "authorization_code",
-        "code": code,
-        "redirect_uri": settings.google_redirect_uri,
-        "client_id": settings.google_client_id,
-        "client_secret": settings.google_client_secret,
-        "code_verifier": row.code_verifier,
-    }, timeout=10)
-    if resp.status_code != 200:
-        raise HTTPException(400, "Google token exchange failed")
+    cfg, jwks_client = oidc_config()
+    row = consume_oauth_state(db, "google", state)
+    tokens = exchange_auth_code(cfg["token_endpoint"], code, row.code_verifier)
 
-    id_token = resp.json()["id_token"]
+    id_token = tokens["id_token"]
     key = jwks_client.get_signing_key_from_jwt(id_token).key
     try:
         claims = jwt.decode(
-            id_token, key, algorithms=["RS256"], audience=settings.google_client_id,
-            options={"require": ["iss", "sub", "aud", "exp", "iat"]}, leeway=60,
+            id_token,
+            key,
+            algorithms=["RS256"],
+            audience=settings.google_client_id,
+            options={"require": ["iss", "sub", "aud", "exp", "iat"]},
+            leeway=60,
         )
     except jwt.PyJWTError as exc:
         raise HTTPException(400, f"Invalid ID token: {exc}") from exc

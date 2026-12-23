@@ -15,7 +15,8 @@ from ..auth_helpers import (
 )
 from ..config import settings
 from ..database import get_db
-from ..email import send_magic_link_email
+from ..email import build_magic_link_email
+from ..email_worker import dispatch_email_event, enqueue_email
 from ..schemas import CodeIn, EmailIn, MagicLinkVerifyIn, TokenOut
 from ..security import verify_password
 
@@ -66,9 +67,20 @@ def request_magic_link(data: EmailIn, background: BackgroundTasks, db: Session =
     user = active_user(db, data.email, require_password=False)
     if user and tokens.count_recent(db, user, "magic_link", 60) < tokens.MAX_CODES_PER_HOUR:
         raw = tokens.create_link(db, user, "magic_link")
-        db.commit()
         url = f"{settings.base_url.rstrip('/')}/auth/magic-link/verify?token={raw}"
-        background.add_task(send_magic_link_email, user.email, url)
+        subject, body = build_magic_link_email(url)
+        event, routing_key = enqueue_email(
+            db,
+            tenant_id=user.tenant_id,
+            template="magic_link",
+            to=user.email,
+            subject=subject,
+            body=body,
+            priority=9,
+            routing_key="email.security.magic_link",
+        )
+        db.commit()
+        background.add_task(dispatch_email_event, event, routing_key)
     return {"message": "If that account exists, a sign-in link has been sent."}
 
 

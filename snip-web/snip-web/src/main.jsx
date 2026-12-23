@@ -22,7 +22,7 @@ function Shell(){
   const showWsBox=!inAdmin&&wsList.length>0&&['/links','/people','/trash'].some(p=>loc.pathname.startsWith(p))
   const unread=notifs.data?.unread_count??0
   const nav=inAdmin
-    ?[['/admin','Users'],['/admin/audit','Audit log'],['/workspaces','Workspaces']]
+    ?[['/admin','Users'],['/admin/audit','Audit log'],['/admin/emails','Email log'],['/workspaces','Workspaces']]
     :[
       ['/workspaces','Workspaces'],
       ['/links','Links'],
@@ -52,6 +52,7 @@ function Shell(){
     <main><Routes>
       {admin&&<Route path="admin" element={<P.Admin/>}/>}
       {admin&&<Route path="admin/audit" element={<P.AuditLog/>}/>}
+      {admin&&<Route path="admin/emails" element={<P.EmailLog/>}/>}
       <Route path="workspaces" element={<P.Workspaces pick={setWs}/>}/>
       {coord&&<Route path="workspaces/new" element={<P.NewWorkspace pick={setWs} reloadSpaces={spaces.reload}/>}/>}
       <Route path="links" element={<P.Links ws={ws} spaces={wsList}/>}/>

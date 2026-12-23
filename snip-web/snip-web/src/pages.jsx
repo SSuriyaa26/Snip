@@ -60,6 +60,24 @@ function parseDetails(raw) {
   }
 }
 
+function useCsvExport() {
+  const nav = useNavigate()
+  const [msg, setMsg] = useState('')
+  async function trigger(body) {
+    try {
+      const r = await api('/reports', 'POST', { ...body, format: 'csv' })
+      setMsg(`Report #${r.id} queued. Download will be available once processing finishes.`)
+    } catch (ex) { alert(ex.message) }
+  }
+  const banner = msg ? (
+    <div className="banner row" style={{ justifyContent: 'space-between' }}>
+      <span>{msg}</span>
+      <button type="button" className="primary" onClick={() => nav('/reports')}>Open Reports &rarr;</button>
+    </div>
+  ) : null
+  return { trigger, banner }
+}
+
 export function Workspaces({ pick }) {
   const [page, setPage] = useState(1)
   const u = useUser(), q = useData(`/workspaces?page=${page}`)
@@ -144,7 +162,7 @@ export function NewWorkspace({ pick, reloadSpaces }) {
 export function Links({ ws, spaces }) {
   const [page, setPage] = useState(1)
   useEffect(() => { setPage(1); setSelected([]) }, [ws])
-  const u = useUser(), nav = useNavigate(), q = useData(ws ? `/links?workspace_id=${ws}&page=${page}` : `/links?page=${page}`)
+  const u = useUser(), q = useData(ws ? `/links?workspace_id=${ws}&page=${page}` : `/links?page=${page}`)
   useEffect(() => {
     const onFocus = () => q.reload()
     window.addEventListener('focus', onFocus)
@@ -153,7 +171,7 @@ export function Links({ ws, spaces }) {
   const space = spaces?.find(x => x.id === ws)
   const [search, setSearch] = useState(''), [tab, setTab] = useState('all'), [selected, setSelected] = useState([])
   const [dest, setDest] = useState(''), [name, setName] = useState(''), [title, setTitle] = useState(''), [err, setErr] = useState(''), [busy, setBusy] = useState(false)
-  const [exportMsg, setExportMsg] = useState('')
+  const csv = useCsvExport()
 
   async function create(e) {
     e.preventDefault(); setErr(''); setBusy(true)
@@ -176,22 +194,16 @@ export function Links({ ws, spaces }) {
       q.reload()
     } catch (ex) { alert(ex.message) } finally { setBusy(false) }
   }
-  async function exportCsv() {
-    try {
-      const r = await api('/reports', 'POST', { workspace_id: ws ?? null, format: 'csv' })
-      setExportMsg(`Report #${r.id} queued.`)
-    } catch (ex) { alert(ex.message) }
-  }
 
   return <>
     <div className="head">
       <div><h1>Links</h1><span className="sub">{space ? `${space.name} · ` : ''}{q.data ? `${q.data.total ?? q.data.length} links` : 'Loading…'}</span></div>
       <div className="row">
         <input className="compact" style={{ width: 240 }} aria-label="Search" placeholder="Search titles, URLs, short code" value={search} onChange={e => setSearch(e.target.value)} />
-        <button type="button" onClick={exportCsv}>Export CSV</button>
+        <button type="button" onClick={() => csv.trigger({ workspace_id: ws ?? null })}>Export CSV</button>
       </div>
     </div>
-    {exportMsg && <div className="banner row" style={{ justifyContent: 'space-between' }}><span>{exportMsg} Download will be available once processing finishes.</span><button type="button" className="primary" onClick={() => nav('/reports')}>Open Reports &rarr;</button></div>}
+    {csv.banner}
     {u.role === 'viewer' && <div className="banner">You have <b>view access</b>. You can browse, search and export.</div>}
     {u.role !== 'viewer' && ws && <div className="card">
       <form onSubmit={create} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -264,7 +276,8 @@ export function LinkDetail() {
   const shares = useData(u.role === 'viewer' ? '/none' : `/links/${id}/shares`)
   const audit = useData(u.role === 'viewer' ? '/none' : `/audit?link_id=${id}&page_size=20`)
   const viewers = useData(u.role === 'viewer' ? '/none' : '/users?role=viewer&page_size=100')
-  const [dest, setDest] = useState(null), [title, setTitle] = useState(null), [err, setErr] = useState(''), [msg, setMsg] = useState(''), [busy, setBusy] = useState(false), [shareOpen, setShareOpen] = useState(false), [qrUrl, setQrUrl] = useState(''), [exportMsg, setExportMsg] = useState('')
+  const [dest, setDest] = useState(null), [title, setTitle] = useState(null), [err, setErr] = useState(''), [msg, setMsg] = useState(''), [busy, setBusy] = useState(false), [shareOpen, setShareOpen] = useState(false), [qrUrl, setQrUrl] = useState('')
+  const csv = useCsvExport()
 
   useEffect(() => {
     const onFocus = () => { q.reload(); clicks.reload(); chartClicks.reload() }
@@ -284,13 +297,6 @@ export function LinkDetail() {
       const a = document.createElement('a')
       a.href = url; a.download = `${q.data?.code || id}.png`; a.click()
       if (!qrUrl) URL.revokeObjectURL(url)
-    } catch (ex) { alert(ex.message) }
-  }
-
-  async function exportCsv(linkId) {
-    try {
-      const r = await api('/reports', 'POST', { link_id: linkId, format: 'csv' })
-      setExportMsg(`Report #${r.id} queued.`)
     } catch (ex) { alert(ex.message) }
   }
 
@@ -321,12 +327,12 @@ export function LinkDetail() {
         </div>
         <div className="row">
           {editable && <button className="primary" onClick={() => setShareOpen(true)}>Share stats</button>}
-          <button type="button" onClick={() => exportCsv(l.id)}>Export CSV</button>
+          <button type="button" onClick={() => csv.trigger({ link_id: l.id })}>Export CSV</button>
           <a className="btn" href={`/api/${l.code}`} target="_blank" rel="noreferrer" onClick={() => setTimeout(() => { q.reload(); clicks.reload(); chartClicks.reload() }, 600)}>Open redirect &rarr;</a>
           {editable && <button className="danger" onClick={() => remove(l)}>Delete</button>}
         </div>
       </div>
-      {exportMsg && <div className="banner row" style={{ justifyContent: 'space-between' }}><span>{exportMsg}</span><button type="button" className="primary" onClick={() => nav('/reports')}>Open Reports &rarr;</button></div>}
+      {csv.banner}
       {coord(u) && l.owner_id !== u.id && <div className="banner">You&rsquo;re a {cap(u.role).toLowerCase()}, so you can edit this link even though {l.owner} owns it.</div>}
       {u.role === 'member' && l.owner_id !== u.id && <div className="banner"><b>Owned by {l.owner}.</b> You can see stats but not edit, delete or see its activity. Ask {l.owner} or a coordinator for changes.</div>}
       <div className="stat-grid">
@@ -477,20 +483,14 @@ function ShareModal({ link, viewers, shares, onClose }) {
 
 export function Shared() {
   const [page, setPage] = useState(1)
-  const nav = useNavigate(), q = useData(`/links/shared?page=${page}`, 5000)
-  const [exportMsg, setExportMsg] = useState('')
-  async function exportCsv() {
-    try {
-      const r = await api('/reports', 'POST', { format: 'csv' })
-      setExportMsg(`Report #${r.id} queued.`)
-    } catch (ex) { alert(ex.message) }
-  }
+  const q = useData(`/links/shared?page=${page}`, 5000)
+  const csv = useCsvExport()
   return <>
     <div className="head">
       <div><h1>Shared with me</h1><span className="sub">Single links shared with you from workspaces you&rsquo;re not in.</span></div>
-      <button type="button" onClick={exportCsv}>Export CSV</button>
+      <button type="button" onClick={() => csv.trigger({})}>Export CSV</button>
     </div>
-    {exportMsg && <div className="banner row" style={{ justifyContent: 'space-between' }}><span>{exportMsg}</span><button type="button" className="primary" onClick={() => nav('/reports')}>Open Reports &rarr;</button></div>}
+    {csv.banner}
     <div className="banner">You see these shared links only. The rest of their workspace stays private. Access ends on the date shown.</div>
     <State q={q}>{d => {
       const list = d.items ?? d
@@ -843,6 +843,90 @@ export function AuditLog() {
           <span>User #{a.actor_id}</span>,
           <span className="sub">{a.target_user_id ? `User #${a.target_user_id}` : '—'}{a.link_id ? <> &middot; <Link to={`/links/${a.link_id}`}>Link #{a.link_id}</Link></> : ''}</span>,
           <span className="sub">{parseDetails(a.details)}</span>
+        ])} />
+        <Pager data={d} page={page} onPage={setPage} />
+      </>
+    }}</State>
+  </>
+}
+
+export function EmailLog() {
+  const [page, setPage] = useState(1)
+  const [statusFilter, setStatusFilter] = useState('')
+  const [busyId, setBusyId] = useState(null)
+  const [busyAll, setBusyAll] = useState(false)
+  const params = new URLSearchParams({ page: String(page), page_size: '20' })
+  if (statusFilter) params.set('status', statusFilter)
+  const q = useData(`/emails?${params.toString()}`, 3000)
+
+  async function retryOne(id) {
+    setBusyId(id)
+    try { await api(`/emails/${id}/retry`, 'POST'); q.reload() }
+    catch (ex) { alert(ex.message) }
+    finally { setBusyId(null) }
+  }
+
+  async function retryAll() {
+    setBusyAll(true)
+    try { await api('/emails/retry-failed', 'POST'); q.reload() }
+    catch (ex) { alert(ex.message) }
+    finally { setBusyAll(false) }
+  }
+
+  const statusPill = st => {
+    if (st === 'sent') return <span className="pill ok">Sent</span>
+    if (st === 'failed') return <span className="pill danger">Failed</span>
+    if (st === 'retrying') return <span className="pill warn">Retrying</span>
+    return <span className="pill">{cap(st)}</span>
+  }
+
+  const nextTryText = iso => {
+    if (!iso) return '—'
+    const diffSec = Math.round((new Date(iso).getTime() - Date.now()) / 1000)
+    if (diffSec <= 0) return 'due now'
+    if (diffSec < 60) return `in ${diffSec} s`
+    return `in ${Math.ceil(diffSec / 60)} min`
+  }
+
+  const failedCount = q.data?.failed_count ?? 0
+
+  return <>
+    <div className="head">
+      <div><h1>Email log</h1><span className="sub">Every email Snip sends, with its 10 s / 1 min / 10 min retries and email.dlq state.</span></div>
+      <div className="row">
+        <select aria-label="Filter by status" value={statusFilter} onChange={e => { setStatusFilter(e.target.value); setPage(1) }}>
+          <option value="">All statuses</option>
+          <option value="sent">Sent</option>
+          <option value="retrying">Retrying</option>
+          <option value="failed">Failed</option>
+        </select>
+        <button type="button" onClick={q.reload}>Refresh</button>
+      </div>
+    </div>
+    <div className="stat-grid">
+      <div className="card"><span className="sub">Sent &middot; 24 h</span><div className="big">{q.data?.sent_24h ?? 0}</div></div>
+      <div className="card"><span className="sub">Retrying now</span><div className="big">{q.data?.retrying_count ?? 0}</div></div>
+      <div className="card"><span className="sub">Failed (in email.dlq)</span><div className="big" style={{ color: failedCount > 0 ? '#b91c1c' : undefined }}>{failedCount}</div></div>
+    </div>
+    {failedCount > 0 && <div className="banner row" style={{ justifyContent: 'space-between' }}>
+      <span><b>{failedCount} email{failedCount === 1 ? '' : 's'} failed.</b> Retrying is safe: each keeps its event ID. Fix bad addresses (550) first.</span>
+      <button type="button" className="primary" disabled={busyAll} onClick={retryAll}>{busyAll ? 'Retrying…' : `Retry all ${failedCount}`}</button>
+    </div>}
+    <State q={q}>{d => {
+      const list = d.items ?? []
+      return <>
+        <Table head={['TEMPLATE', 'TO', 'ATTEMPT', 'LAST SMTP RESPONSE', 'NEXT TRY', 'STATUS', '']} rows={list.map(em => [
+          <><b>{cap(em.template)}</b>{em.priority >= 9 && <span className="pill" style={{ marginLeft: 6 }}>priority {em.priority}</span>}</>,
+          <span>{em.recipient_email}</span>,
+          <span className="mono">{em.attempts} / {em.max_attempts}</span>,
+          <span className="sub">{em.last_smtp_response || '—'}</span>,
+          <span className="sub">{em.status === 'retrying' ? nextTryText(em.next_retry_at) : '—'}</span>,
+          statusPill(em.status),
+          em.status === 'failed'
+            ? <button type="button" disabled={busyId === em.id} onClick={() => retryOne(em.id)}>Retry</button>
+            : em.status === 'retrying'
+              ? <button type="button" disabled={busyId === em.id} onClick={() => retryOne(em.id)}>Retry now</button>
+              : <span className="sub">{em.sent_at ? fmt(em.sent_at) : '—'}</span>
         ])} />
         <Pager data={d} page={page} onPage={setPage} />
       </>

@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 TEST_DB = Path("test_share_notifications.sqlite3")
 os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DB}"
 
+import app.email_worker as email_worker_mod
 import app.routers.links_shares as links_shares_mod
 import app.share_queue as share_queue_mod
 import app.share_worker as share_worker_mod
@@ -93,7 +94,12 @@ def _cleanup() -> None:
 def test_share_link_creates_one_notification_one_email_one_audit_even_on_duplicate_delivery(monkeypatch):
     ctx = _seed_share_context()
     sent_emails: list[dict] = []
-    monkeypatch.setattr(share_worker_mod, "send_link_shared_email", lambda **kw: sent_emails.append(kw))
+    def _record_smtp(*, to: str, subject: str, body: str, timeout=None) -> str:
+        sent_emails.append({"to": to, "subject": subject, "body": body})
+        return "250 OK"
+
+    monkeypatch.setattr(share_worker_mod, "publish_email_event", lambda _e, **_kw: False)
+    monkeypatch.setattr(email_worker_mod, "send_email_with_response", _record_smtp)
 
     queued_events: list[tuple[object, bytes]] = []
 
@@ -124,7 +130,7 @@ def test_share_link_creates_one_notification_one_email_one_audit_even_on_duplica
             self.nacked = []
 
         def queue_declare(self, queue, **_kwargs):
-            return SimpleNamespace(method=SimpleNamespace(message_count=len(broker.queues[queue])))
+            return SimpleNamespace(method=SimpleNamespace(message_count=len(broker.queues.setdefault(queue, deque()))))
 
         def basic_qos(self, **_kwargs):
             pass
@@ -173,7 +179,7 @@ def test_share_link_creates_one_notification_one_email_one_audit_even_on_duplica
 
         assert len(sent_emails) == 1
         assert sent_emails[0]["to"] == ctx["viewer_email"]
-        assert sent_emails[0]["link_code"] == "promo26"
+        assert "/promo26" in sent_emails[0]["subject"]
 
         with SessionLocal() as db:
             assert db.query(Notification).filter(Notification.user_id == ctx["viewer_id"]).count() == 1
@@ -226,14 +232,16 @@ def test_share_email_retry_on_smtp_error_still_yields_single_notif_email_and_aud
         attempts = 0
         sent_emails: list[dict] = []
 
-        def _flaky_email(**kw):
+        def _flaky_email(*, to: str, subject: str, body: str, timeout=None) -> str:
             nonlocal attempts
             attempts += 1
             if attempts == 1:
                 raise OSError("SMTP temporarily down")
-            sent_emails.append(kw)
+            sent_emails.append({"to": to, "subject": subject, "body": body})
+            return "250 OK"
 
-        monkeypatch.setattr(share_worker_mod, "send_link_shared_email", _flaky_email)
+        monkeypatch.setattr(share_worker_mod, "publish_email_event", lambda _e, **_kw: False)
+        monkeypatch.setattr(email_worker_mod, "send_email_with_response", _flaky_email)
 
         event = {
             "event_id": "share-evt-retry-1",
@@ -272,6 +280,7 @@ def test_share_email_retry_on_smtp_error_still_yields_single_notif_email_and_aud
         res1 = handle_share_delivery(ch, SimpleNamespace(delivery_tag=1), SimpleNamespace(headers={"x-attempt": 1}), body)
         assert res1 == "retried"
         assert len(published) == 1
+        assert published[0][0] == "links.shared.retry.10s"
         assert published[0][1].headers["x-attempt"] == 2
 
         # Attempt 2 succeeds on SMTP -> processed
@@ -295,7 +304,12 @@ def test_share_link_local_fallback_with_idempotency_key(monkeypatch):
     ctx = _seed_share_context()
     sent_emails: list[dict] = []
     monkeypatch.setattr(links_shares_mod, "publish_share_event", lambda _e: False)
-    monkeypatch.setattr(share_worker_mod, "send_link_shared_email", lambda **kw: sent_emails.append(kw))
+    def _record_smtp(*, to: str, subject: str, body: str, timeout=None) -> str:
+        sent_emails.append({"to": to, "subject": subject, "body": body})
+        return "250 OK"
+
+    monkeypatch.setattr(share_worker_mod, "publish_email_event", lambda _e, **_kw: False)
+    monkeypatch.setattr(email_worker_mod, "send_email_with_response", _record_smtp)
 
     client = TestClient(app)
     try:
@@ -312,5 +326,118 @@ def test_share_link_local_fallback_with_idempotency_key(monkeypatch):
         with SessionLocal() as db:
             assert db.query(Notification).count() == 1
             assert db.query(AuditLog).count() == 1
+    finally:
+        _cleanup()
+
+
+def test_share_email_routes_through_email_send_with_retry_payload(monkeypatch):
+    ctx = _seed_share_context()
+    published_emails: list[tuple[dict, str, int]] = []
+    direct_sends: list[dict] = []
+
+    def _fake_publish(email_event: dict, *, routing_key: str = "email.send", exchange=None, attempt: int = 1) -> bool:
+        published_emails.append((email_event, routing_key, attempt))
+        return True
+
+    monkeypatch.setattr(share_worker_mod, "publish_email_event", _fake_publish)
+    monkeypatch.setattr(email_worker_mod, "send_email_with_response", lambda **kw: direct_sends.append(kw) or "250 OK")
+
+    event = {
+        "event_id": "share-evt-email-queue-1",
+        "type": "link_shared",
+        "tenant_id": ctx["tenant_id"],
+        "actor_id": ctx["admin_id"],
+        "actor_name": "Admin",
+        "target_user_id": ctx["viewer_id"],
+        "target_email": ctx["viewer_email"],
+        "target_name": "Maya Viewer",
+        "link_id": ctx["link_id"],
+        "link_code": "promo26",
+        "link_title": "Promo 2026",
+        "expires_at": None,
+    }
+    try:
+        res1 = process_share_event(event)
+        res2 = process_share_event(event)  # duplicate delivery
+
+        assert res1 == {"notification_created": True, "audit_created": True, "email_sent": True}
+        assert res2 == {"notification_created": False, "audit_created": False, "email_sent": False}
+        assert len(direct_sends) == 0
+        assert len(published_emails) == 1
+        email_event, routing_key, attempt = published_emails[0]
+        assert routing_key == "email.link_shared"
+        assert attempt == 1
+        assert email_event["event_id"] == "share-evt-email-queue-1"
+        assert email_event["to"] == ctx["viewer_email"]
+        assert email_event["priority"] == 5
+
+        with SessionLocal() as db:
+            row = db.query(EmailDelivery).filter(EmailDelivery.event_id == "share-evt-email-queue-1").one()
+            assert row.status == "queued"
+            assert row.max_attempts == settings.email_max_attempts
+            assert json.loads(row.payload_json)["to"] == ctx["viewer_email"]
+            assert db.query(Notification).count() == 1
+            assert db.query(AuditLog).count() == 1
+    finally:
+        _cleanup()
+
+
+def test_share_event_backoff_10s_1m_10m_then_dlq(monkeypatch):
+    ctx = _seed_share_context()
+    declared: dict[str, dict] = {}
+
+    class _FakeCh:
+        def __init__(self):
+            self.published: list[tuple[str, object, bytes]] = []
+            self.acked: list[int] = []
+            self.nacked: list[tuple[int, bool]] = []
+
+        def queue_declare(self, queue: str, durable: bool = True, arguments: dict | None = None):
+            assert durable is True
+            declared[queue] = dict(arguments or {})
+
+        def basic_publish(self, *, exchange, routing_key, body, properties, mandatory=False):
+            self.published.append((routing_key, properties, body))
+
+        def basic_ack(self, delivery_tag):
+            self.acked.append(delivery_tag)
+
+        def basic_nack(self, delivery_tag, requeue=False):
+            self.nacked.append((delivery_tag, requeue))
+
+    ch = _FakeCh()
+    share_queue_mod.declare_share_queues(ch)
+
+    assert declared[settings.share_events_queue_name]["x-dead-letter-routing-key"] == settings.share_events_dlq_name
+    assert declared["links.shared.retry.10s"]["x-message-ttl"] == 10_000
+    assert declared["links.shared.retry.1m"]["x-message-ttl"] == 60_000
+    assert declared["links.shared.retry.10m"]["x-message-ttl"] == 600_000
+    for rq in ("links.shared.retry.10s", "links.shared.retry.1m", "links.shared.retry.10m"):
+        assert declared[rq]["x-dead-letter-routing-key"] == settings.share_events_queue_name
+
+    monkeypatch.setattr(
+        share_worker_mod,
+        "process_share_event",
+        lambda _e: (_ for _ in ()).throw(RuntimeError("transient failure")),
+    )
+    body = json.dumps({"event_id": "share-backoff-1", "type": "link_shared"}).encode()
+    try:
+        # Attempts 1, 2, 3 route to 10s, 1m, 10m retry queues
+        r1 = handle_share_delivery(ch, SimpleNamespace(delivery_tag=1), SimpleNamespace(headers={"x-attempt": 1}), body)
+        r2 = handle_share_delivery(ch, SimpleNamespace(delivery_tag=2), ch.published[0][1], body)
+        r3 = handle_share_delivery(ch, SimpleNamespace(delivery_tag=3), ch.published[1][1], body)
+        assert [r1, r2, r3] == ["retried", "retried", "retried"]
+        assert [p[0] for p in ch.published] == [
+            "links.shared.retry.10s",
+            "links.shared.retry.1m",
+            "links.shared.retry.10m",
+        ]
+        assert [p[1].headers["x-attempt"] for p in ch.published] == [2, 3, 4]
+        assert ch.acked == [1, 2, 3]
+
+        # Attempt 4 dead-letters to links.shared.dlq
+        r4 = handle_share_delivery(ch, SimpleNamespace(delivery_tag=4), ch.published[2][1], body)
+        assert r4 == "dead_lettered"
+        assert ch.nacked == [(4, False)]
     finally:
         _cleanup()

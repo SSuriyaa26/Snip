@@ -4,38 +4,29 @@ import argparse
 from datetime import datetime
 import json
 import logging
-import signal
 import smtplib
-import time
 
 import pika
-from pika.exceptions import AMQPError
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .config import settings
-from .database import SessionLocal, init_db
-from .email import send_link_shared_email
+from .database import SessionLocal, insert_ignore_stmt
+from .email import build_link_shared_email
+from .email_queue import publish_email_event
+from .email_worker import run_email_fallback
 from .models import AuditLog, EmailDelivery, Notification
-from .share_queue import declare_share_queues
-from .tokens import utc_now
+from .rabbit import run_consumer
+from .share_queue import declare_share_queues, share_retry_queue_name
 
 logger = logging.getLogger(__name__)
-
-
-def _insert_ignore(dialect_name: str, model, values: dict):
-    if dialect_name == "postgresql":
-        return pg_insert(model).values(**values).on_conflict_do_nothing(index_elements=["event_id"])
-    if dialect_name == "sqlite":
-        return sqlite_insert(model).values(**values).on_conflict_do_nothing(index_elements=["event_id"])
-    raise ValueError(f"Unsupported SQL dialect: {dialect_name}")
 
 
 def process_share_event(event: dict) -> dict[str, bool]:
     """Process a link-share event idempotently by event_id.
 
     Creates at most one Notification, one AuditLog, and one EmailDelivery/email
-    even if the same event is delivered multiple times.
+    even if the same event is delivered multiple times. Outgoing emails are
+    dispatched onto email.send so they inherit 10s/1m/10m TTL retries,
+    email.dlq, priority ordering, and Admin Retry support.
     """
     event_id = str(event["event_id"])[:64]
     tenant_id = int(event["tenant_id"])
@@ -57,12 +48,30 @@ def process_share_event(event: dict) -> dict[str, bool]:
 
     label = f"{link_title} (/{link_code})" if link_title else f"/{link_code}"
     exp_note = f" (until {exp_iso[:10]})" if exp_iso else ""
-    email_subject = f"{actor_name} shared {label} with you on Snip"
+    link_url = f"{settings.base_url.rstrip('/')}/links/{link_id}"
+    email_subject, email_body = build_link_shared_email(
+        name=target_name,
+        sharer_name=actor_name,
+        link_code=link_code,
+        link_title=link_title,
+        link_url=link_url,
+        expires_at=parsed_exp,
+    )
+    email_event = {
+        "event_id": event_id,
+        "type": "email.link_shared",
+        "tenant_id": tenant_id,
+        "template": "link_shared",
+        "to": target_email,
+        "subject": email_subject,
+        "body": email_body,
+        "priority": 5,
+    }
 
     with SessionLocal() as db:
         dialect = db.get_bind().dialect.name
         notif_res = db.execute(
-            _insert_ignore(
+            insert_ignore_stmt(
                 dialect,
                 Notification,
                 {
@@ -74,10 +83,11 @@ def process_share_event(event: dict) -> dict[str, bool]:
                     "title": f"{actor_name} shared {label}",
                     "message": f"{actor_name} shared /{link_code} with you{exp_note}.",
                 },
+                ["event_id"],
             )
         )
         audit_res = db.execute(
-            _insert_ignore(
+            insert_ignore_stmt(
                 dialect,
                 AuditLog,
                 {
@@ -96,18 +106,26 @@ def process_share_event(event: dict) -> dict[str, bool]:
                         separators=(",", ":"),
                     ),
                 },
+                ["event_id"],
             )
         )
         email_res = db.execute(
-            _insert_ignore(
+            insert_ignore_stmt(
                 dialect,
                 EmailDelivery,
                 {
+                    "tenant_id": tenant_id,
                     "event_id": event_id,
+                    "template": "link_shared",
                     "recipient_email": target_email,
-                    "subject": email_subject,
-                    "status": "sending",
+                    "subject": email_subject[:300],
+                    "priority": 5,
+                    "attempts": 0,
+                    "max_attempts": settings.email_max_attempts,
+                    "payload_json": json.dumps(email_event, separators=(",", ":")),
+                    "status": "queued",
                 },
+                ["event_id"],
             )
         )
         db.commit()
@@ -117,33 +135,20 @@ def process_share_event(event: dict) -> dict[str, bool]:
 
     sent_email = False
     if claimed_email:
-        try:
-            link_url = f"{settings.base_url.rstrip('/')}/links/{link_id}"
-            send_link_shared_email(
-                to=target_email,
-                name=target_name,
-                sharer_name=actor_name,
-                link_code=link_code,
-                link_title=link_title,
-                link_url=link_url,
-                expires_at=parsed_exp,
-            )
+        if publish_email_event(email_event, routing_key="email.link_shared", attempt=1):
             sent_email = True
-        except Exception:
-            with SessionLocal() as cleanup_db:
-                cleanup_db.query(EmailDelivery).filter(
-                    EmailDelivery.event_id == event_id,
-                    EmailDelivery.status == "sending",
-                ).delete(synchronize_session=False)
-                cleanup_db.commit()
-            raise
-
-        with SessionLocal() as done_db:
-            done_db.query(EmailDelivery).filter(EmailDelivery.event_id == event_id).update(
-                {"status": "sent", "sent_at": utc_now()},
-                synchronize_session=False,
-            )
-            done_db.commit()
+        else:
+            try:
+                sent_email = run_email_fallback(email_event, raise_on_error=True) == "sent"
+            except Exception:
+                # Release claim so links.shared retry can re-attempt without conflating with email.dlq failures.
+                with SessionLocal() as cleanup_db:
+                    cleanup_db.query(EmailDelivery).filter(
+                        EmailDelivery.event_id == event_id,
+                        EmailDelivery.status == "failed",
+                    ).delete(synchronize_session=False)
+                    cleanup_db.commit()
+                raise
 
     return {
         "notification_created": created_notif,
@@ -166,9 +171,15 @@ def handle_share_delivery(
     props,
     body: bytes,
     *,
+    retry_delays: tuple[float, ...] | list[float] | None = None,
     max_attempts: int | None = None,
 ) -> str:
-    """Consume one link-share event delivery with retry and DLQ handling."""
+    """Consume one link-share event delivery with exponential backoff TTL retries and DLQ."""
+    delays = (
+        tuple(retry_delays)
+        if retry_delays is not None
+        else tuple(settings.share_event_retry_delays_seconds)
+    )
     limit = max_attempts or settings.share_event_max_attempts
     try:
         event = json.loads(body)
@@ -188,7 +199,8 @@ def handle_share_delivery(
         return "processed"
     except Exception as exc:
         logger.warning("Share event %s attempt %s/%s failed: %s", event["event_id"], attempt, limit, exc)
-        if attempt < limit:
+        if attempt < limit and (attempt - 1) < len(delays):
+            delay_s = delays[attempt - 1]
             next_headers = dict(headers)
             next_headers["x-attempt"] = attempt + 1
             retry_props = pika.BasicProperties(
@@ -199,7 +211,7 @@ def handle_share_delivery(
             )
             channel.basic_publish(
                 exchange="",
-                routing_key=settings.share_events_queue_name,
+                routing_key=share_retry_queue_name(delay_s),
                 body=body,
                 properties=retry_props,
                 mandatory=True,
@@ -213,52 +225,13 @@ def handle_share_delivery(
 
 def consume_share_events(*, once: bool = False) -> None:
     """Consume link-share events from RabbitMQ."""
-    init_db()
-    running = True
-
-    def _stop(_signum, _frame):
-        nonlocal running
-        running = False
-
-    signal.signal(signal.SIGINT, _stop)
-    signal.signal(signal.SIGTERM, _stop)
-
-    while running:
-        conn = None
-        try:
-            params = pika.URLParameters(settings.rabbitmq_url)
-            conn = pika.BlockingConnection(params)
-            ch = conn.channel()
-            declare_share_queues(ch)
-            ch.basic_qos(prefetch_count=1)
-
-            for method, props, body in ch.consume(
-                settings.share_events_queue_name,
-                inactivity_timeout=0.5,
-            ):
-                if method is not None:
-                    handle_share_delivery(ch, method, props, body)
-
-                if not running:
-                    break
-                if once and method is None:
-                    q = ch.queue_declare(queue=settings.share_events_queue_name, passive=True)
-                    if q.method.message_count == 0:
-                        break
-
-            if once or not running:
-                break
-        except AMQPError as exc:
-            if not running:
-                break
-            logger.warning("RabbitMQ connection error (%s); reconnecting in 2s", exc)
-            time.sleep(2)
-        finally:
-            if conn is not None and not conn.is_closed:
-                try:
-                    conn.close()
-                except AMQPError:
-                    pass
+    run_consumer(
+        queue_name=settings.share_events_queue_name,
+        declare_fn=declare_share_queues,
+        on_message=handle_share_delivery,
+        once=once,
+        pika_module=pika,
+    )
 
 
 def main() -> None:

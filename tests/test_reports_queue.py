@@ -19,6 +19,7 @@ from app.models import Report, Tenant, User
 from app.report_queue import close_thread_channel, declare_report_queues
 from app.report_worker import consume_reports
 from app.security import create_token
+from conftest import require_rabbitmq
 
 
 def _seed_user() -> str:
@@ -57,6 +58,7 @@ def _purge_report_queues() -> None:
 
 
 def test_report_worker_throws_3_times_dead_letters_to_reports_build_dlq(monkeypatch):
+    require_rabbitmq()
     token = _seed_user()
     _purge_report_queues()
     headers = {"Authorization": f"Bearer {token}"}

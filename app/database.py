@@ -1,4 +1,6 @@
 from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from .config import settings
@@ -22,6 +24,17 @@ def init_db(target_engine=None) -> None:
     eng = target_engine or engine
     Base.metadata.create_all(bind=eng)
     inspector = inspect(eng)
+    if "links" in inspector.get_table_names():
+        lcols = {col["name"] for col in inspector.get_columns("links")}
+        link_alters = {
+            "rate_limit_per_link": "ALTER TABLE links ADD COLUMN rate_limit_per_link INTEGER",
+            "rate_limit_per_ip_per_link": "ALTER TABLE links ADD COLUMN rate_limit_per_ip_per_link INTEGER",
+        }
+        missing_link_cols = [sql for col, sql in link_alters.items() if col not in lcols]
+        if missing_link_cols:
+            with eng.begin() as conn:
+                for sql in missing_link_cols:
+                    conn.execute(text(sql))
     if "clicks" in inspector.get_table_names():
         cols = {col["name"] for col in inspector.get_columns("clicks")}
         if "event_id" not in cols:
@@ -46,6 +59,23 @@ def init_db(target_engine=None) -> None:
         if "attempts" not in rcols:
             with eng.begin() as conn:
                 conn.execute(text("ALTER TABLE reports ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"))
+    if "email_deliveries" in inspector.get_table_names():
+        ecols = {col["name"] for col in inspector.get_columns("email_deliveries")}
+        alters = {
+            "tenant_id": "ALTER TABLE email_deliveries ADD COLUMN tenant_id INTEGER",
+            "template": "ALTER TABLE email_deliveries ADD COLUMN template VARCHAR(40) NOT NULL DEFAULT 'email'",
+            "priority": "ALTER TABLE email_deliveries ADD COLUMN priority INTEGER NOT NULL DEFAULT 5",
+            "attempts": "ALTER TABLE email_deliveries ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+            "max_attempts": "ALTER TABLE email_deliveries ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 4",
+            "last_smtp_response": "ALTER TABLE email_deliveries ADD COLUMN last_smtp_response VARCHAR(500)",
+            "next_retry_at": "ALTER TABLE email_deliveries ADD COLUMN next_retry_at TIMESTAMP",
+            "payload_json": "ALTER TABLE email_deliveries ADD COLUMN payload_json VARCHAR(4000)",
+        }
+        missing = [sql for col, sql in alters.items() if col not in ecols]
+        if missing:
+            with eng.begin() as conn:
+                for sql in missing:
+                    conn.execute(text(sql))
 
 
 def get_db():
@@ -63,3 +93,12 @@ def paginate(query, page: int, page_size: int) -> tuple[list, int, int]:
         return [], total, pages
     items = query.offset((page - 1) * page_size).limit(page_size).all()
     return items, total, pages
+
+
+def insert_ignore_stmt(dialect_name: str, model, values, index_elements: list[str]):
+    """Build a PostgreSQL or SQLite INSERT ... ON CONFLICT DO NOTHING statement."""
+    if dialect_name == "postgresql":
+        return pg_insert(model).values(values).on_conflict_do_nothing(index_elements=index_elements)
+    if dialect_name == "sqlite":
+        return sqlite_insert(model).values(values).on_conflict_do_nothing(index_elements=index_elements)
+    raise ValueError(f"Unsupported SQL dialect for idempotent insert: {dialect_name}")

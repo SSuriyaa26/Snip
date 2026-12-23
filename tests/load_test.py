@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from app.click_queue import declare_clicks_queues
 from app.config import settings
 from app.database import SessionLocal, engine
 from app.models import Click, Link, Tenant, User, Workspace
@@ -101,7 +102,7 @@ def _cleanup_test_data(
         conn = pika.Connection(pika.URLParameters(settings.rabbitmq_url), timeout=2)
         try:
             ch = conn.channel()
-            ch.queue_declare(queue=settings.clicks_queue_name, durable=True)
+            declare_clicks_queues(ch)
             ch.queue_purge(queue=settings.clicks_queue_name)
         finally:
             conn.close()
@@ -161,6 +162,16 @@ def _read_dead_tuples(conn) -> tuple[int | None, int]:
         return rows.get("rate_limits"), int(rows.get("clicks", 0))
 
 
+def _sample_click_queue_depth(ch) -> int | None:
+    if ch is None:
+        return None
+    try:
+        res = ch.queue_declare(queue=settings.clicks_queue_name, durable=True, passive=True)
+        return int(res.method.message_count)
+    except Exception:
+        return None
+
+
 async def _run_level(
     base_url: str,
     code: str,
@@ -174,7 +185,18 @@ async def _run_level(
     ips = [f"198.51.100.{level_idx * 10 + i}" for i in range(1, 5)]
     latencies_ms: list[float] = []
     status_counts = {"302": 0, "429": 0, "5xx": 0, "err": 0}
-    peak = {"total_conns": 0, "busy_conns": 0, "max_lock_waits": 0, "lock_wait_samples": 0}
+    peak = {"total_conns": 0, "busy_conns": 0, "max_lock_waits": 0, "lock_wait_samples": 0, "q_depth_peak": None}
+
+    rmq_conn = None
+    rmq_ch = None
+    try:
+        rmq_conn = pika.Connection(pika.URLParameters(settings.rabbitmq_url), timeout=2)
+        rmq_ch = rmq_conn.channel()
+        declare_clicks_queues(rmq_ch)
+        peak["q_depth_peak"] = 0
+    except Exception:
+        rmq_conn = None
+        rmq_ch = None
 
     stop_monitor = False
 
@@ -185,6 +207,9 @@ async def _run_level(
                 pg_conn.commit()
             except Exception:
                 pg_conn.rollback()
+            depth = _sample_click_queue_depth(rmq_ch)
+            if depth is not None:
+                peak["q_depth_peak"] = max(peak["q_depth_peak"] or 0, depth)
             await asyncio.sleep(0.05)
 
     queue: asyncio.Queue[int] = asyncio.Queue()
@@ -227,6 +252,15 @@ async def _run_level(
         stop_monitor = True
         await mon_task
 
+    q_depth_end = _sample_click_queue_depth(rmq_ch)
+    if q_depth_end is not None:
+        peak["q_depth_peak"] = max(peak["q_depth_peak"] or 0, q_depth_end)
+    if rmq_conn is not None:
+        try:
+            rmq_conn.close()
+        except Exception:
+            pass
+
     rl_dead, clicks_dead = _read_dead_tuples(pg_conn)
     sorted_lat = sorted(latencies_ms)
     p50 = statistics.median(sorted_lat) if sorted_lat else 0.0
@@ -242,6 +276,8 @@ async def _run_level(
         "rps": rps,
         "p50_ms": p50,
         "p95_ms": p95,
+        "q_depth_peak": peak["q_depth_peak"],
+        "q_depth_end": q_depth_end,
         "db_conns_total": peak["total_conns"],
         "db_conns_busy": peak["busy_conns"],
         "lock_waits_peak": peak["max_lock_waits"],
@@ -259,17 +295,18 @@ def format_report(label: str, rows: list[dict]) -> str:
     lines = [
         f"## Load Test Report — {label}",
         "",
-        "| Level (Conc / Reqs) | RPS | p50 (ms) | p95 (ms) | DB Conns (busy / total) | Row Lock Waits (peak / samples) | `rate_limits` Dead Tuples | `clicks` Dead Tuples | 302 / 429 / Fail |",
-        "| --- | ---: | ---: | ---: | :---: | :---: | ---: | ---: | :---: |",
+        "| Level (Conc / Reqs) | RPS | p50 (ms) | p95 (ms) | `clicks.write` Depth (peak / end) | DB Conns (busy / total) | Row Lock Waits (peak / samples) | `rate_limits` Dead Tuples | `clicks` Dead Tuples | 302 / 429 / Fail |",
+        "| --- | ---: | ---: | ---: | :---: | :---: | :---: | ---: | ---: | :---: |",
     ]
     broke_at = None
     for r in rows:
         rl_dead = "N/A (Redis)" if r["rate_limits_dead_tup"] is None else str(r["rate_limits_dead_tup"])
+        q_depth = "N/A" if r["q_depth_peak"] is None else f"{r['q_depth_peak']} / {r['q_depth_end']}"
         if broke_at is None and (r["failures"] > 0 or r["p95_ms"] >= 1000.0):
             broke_at = f"concurrency={r['concurrency']} (failures={r['failures']}, p95={r['p95_ms']:.1f} ms)"
         lines.append(
             f"| {r['concurrency']} / {r['requests']} | {r['rps']:.1f} | {r['p50_ms']:.1f} | {r['p95_ms']:.1f} "
-            f"| {r['db_conns_busy']} / {r['db_conns_total']} | {r['lock_waits_peak']} / {r['lock_wait_samples']} "
+            f"| {q_depth} | {r['db_conns_busy']} / {r['db_conns_total']} | {r['lock_waits_peak']} / {r['lock_wait_samples']} "
             f"| {rl_dead} | {r['clicks_dead_tup']} | {r['ok_302']} / {r['rl_429']} / {r['failures']} |"
         )
     lines.append("")

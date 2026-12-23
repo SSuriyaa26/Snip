@@ -98,6 +98,8 @@ class Link(Base):
     name = Column(String(120), nullable=True)
     destination_url = Column(String, nullable=False)
     title = Column(String(200), nullable=True)
+    rate_limit_per_link = Column(Integer, nullable=True)
+    rate_limit_per_ip_per_link = Column(Integer, nullable=True)
     deleted_at = Column(DateTime(timezone=True), index=True, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
@@ -180,9 +182,33 @@ class EmailDelivery(Base):
     __tablename__ = "email_deliveries"
 
     id = Column(Integer, primary_key=True)
+    tenant_id = Column(Integer, ForeignKey("tenants.id"), index=True, nullable=True)
     event_id = Column(String(64), unique=True, nullable=False)
+    template = Column(String(40), default="email", nullable=False)
     recipient_email = Column(String, nullable=False)
     subject = Column(String(300), nullable=False)
-    status = Column(String(20), default="sending", nullable=False)
+    priority = Column(Integer, default=5, nullable=False)
+    attempts = Column(Integer, default=0, nullable=False)
+    max_attempts = Column(Integer, default=4, nullable=False)
+    last_smtp_response = Column(String(500), nullable=True)
+    next_retry_at = Column(DateTime(timezone=True), nullable=True)
+    payload_json = Column(String(4000), nullable=True)
+    status = Column(String(20), default="sending", index=True, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     sent_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class IdempotencyRecord(Base):
+    __tablename__ = "idempotency_records"
+    __table_args__ = (
+        UniqueConstraint("user_id", "scope", "key", name="uq_idempotency_user_scope_key"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), index=True, nullable=False)
+    scope = Column(String(64), nullable=False)
+    key = Column(String(128), nullable=False)
+    request_hash = Column(String(64), nullable=False)
+    link_id = Column(Integer, ForeignKey("links.id", ondelete="CASCADE"), nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)

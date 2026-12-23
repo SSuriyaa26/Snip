@@ -2,7 +2,8 @@ from fastapi import BackgroundTasks, HTTPException, status
 from sqlalchemy.orm import Session
 
 from . import tokens
-from .email import send_otp_email
+from .email import build_otp_email
+from .email_worker import dispatch_email_event, enqueue_email
 from .models import User
 from .schemas import ResetLinkIn, TokenOut, UserOut
 from .security import create_token, hash_password, password_problems
@@ -78,8 +79,19 @@ def send_otp(
     purpose: str,
 ) -> None:
     code = tokens.create_otp(db, user, token_type)
+    subject, body = build_otp_email(code, purpose)
+    event, routing_key = enqueue_email(
+        db,
+        tenant_id=user.tenant_id,
+        template="otp",
+        to=user.email,
+        subject=subject,
+        body=body,
+        priority=9,
+        routing_key="email.security.otp",
+    )
     db.commit()
-    background.add_task(send_otp_email, user.email, code, purpose)
+    background.add_task(dispatch_email_event, event, routing_key)
 
 
 def verify_otp_or_raise(

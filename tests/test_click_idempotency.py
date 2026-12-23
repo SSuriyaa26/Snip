@@ -54,8 +54,9 @@ class _FakeChannel:
         else:
             self.acked.add(delivery_tag)
 
-    def basic_nack(self, delivery_tag: int, requeue: bool = False):
+    def basic_nack(self, delivery_tag: int, multiple: bool = False, requeue: bool = False):
         self.nacked.add(delivery_tag)
+        self.last_nack = (delivery_tag, multiple, requeue)
 
 
 def _seed_link() -> tuple[int, str]:
@@ -293,8 +294,8 @@ def test_publish_click_includes_event_id_and_redirect_fallback_dedupes(monkeypat
         assert published[0][1] == "evt-fixed-1"
 
         # Verify redirect fallback populates event_id and tolerates duplicate commit
-        monkeypatch.setattr(redirect_mod, "check_redirect_rate_limit", lambda _req: None)
-        monkeypatch.setattr(redirect_mod, "get_cached_link", lambda _code: (link_id, "https://example.com", False))
+        monkeypatch.setattr(redirect_mod, "check_redirect_rate_limit", lambda *_args, **_kw: None)
+        monkeypatch.setattr(redirect_mod, "get_cached_link_entry", lambda _code: (link_id, "https://example.com", False, None, None))
         monkeypatch.setattr(redirect_mod, "publish_click", lambda **_: False)
         monkeypatch.setattr(redirect_mod.uuid, "uuid4", lambda: SimpleNamespace(hex="same-redirect-event"))
 
@@ -332,3 +333,39 @@ def test_init_db_adds_event_id_to_legacy_clicks_table(tmp_path):
             assert c.execute(text("SELECT COUNT(*) FROM clicks")).scalar() == 1
     finally:
         legacy_engine.dispose()
+
+
+def test_flush_batch_requeues_on_transient_operational_error(monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    link_id, _ = _seed_link()
+    try:
+        class _FailingSession:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def get_bind(self):
+                return SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
+
+            def execute(self, *_args, **_kwargs):
+                raise OperationalError("INSERT", {}, Exception("database unavailable"))
+
+        monkeypatch.setattr(click_writer_mod, "SessionLocal", lambda: _FailingSession())
+        monkeypatch.setattr(click_writer_mod.time, "sleep", lambda _s: None)
+
+        ch = _FakeChannel()
+        ch.delivered_tags = [1, 2]
+        ts = datetime(2026, 12, 23, 4, 0, 0, tzinfo=timezone.utc).isoformat()
+        batch = [
+            (1, _parse_click(json.dumps({"event_id": "op1", "link_id": link_id, "timestamp": ts, "ip_hash": "a" * 64}).encode())),
+            (2, _parse_click(json.dumps({"event_id": "op2", "link_id": link_id, "timestamp": ts, "ip_hash": "b" * 64}).encode())),
+        ]
+        inserted = _flush_batch(ch, batch)
+        assert inserted == 0
+        assert not ch.acked
+        assert ch.last_nack == (2, True, True)
+    finally:
+        _cleanup_db()

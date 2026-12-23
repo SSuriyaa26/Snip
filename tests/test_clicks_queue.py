@@ -15,13 +15,14 @@ from fastapi.testclient import TestClient
 TEST_DB = Path("test_clicks_queue.sqlite3")
 os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DB}"
 
-from app.click_queue import close_thread_channel
+from app.click_queue import close_thread_channel, declare_clicks_queues
 from app.click_writer import consume_clicks
 from app.config import settings
 from app.database import Base, SessionLocal, engine
 from app.main import app
 from app.models import Click, Link, Tenant, User, Workspace
 from app.rate_limit import get_redis
+from conftest import require_rabbitmq, require_redis
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -54,7 +55,8 @@ def _queue_depth() -> int:
     conn = pika.Connection(pika.URLParameters(settings.rabbitmq_url))
     try:
         ch = conn.channel()
-        res = ch.queue_declare(queue=settings.clicks_queue_name, durable=True)
+        declare_clicks_queues(ch)
+        res = ch.queue_declare(queue=settings.clicks_queue_name, passive=True)
         return res.method.message_count
     finally:
         conn.close()
@@ -64,16 +66,20 @@ def _purge_queue() -> None:
     conn = pika.Connection(pika.URLParameters(settings.rabbitmq_url))
     try:
         ch = conn.channel()
-        ch.queue_declare(queue=settings.clicks_queue_name, durable=True)
+        declare_clicks_queues(ch)
         ch.queue_purge(queue=settings.clicks_queue_name)
+        ch.queue_purge(queue=settings.clicks_dlq_name)
     finally:
         conn.close()
 
 
-def test_1000_redirects_queued_then_written_by_worker():
+def test_1000_redirects_queued_then_written_by_worker(monkeypatch):
+    require_rabbitmq()
+    redis_client = get_redis()
+    require_redis(redis_client)
+    monkeypatch.setattr(settings, "redirect_rate_limit_enabled", False)
     code = _seed_link()
     _purge_queue()
-    redis_client = get_redis()
     redis_client.delete(f"link:{code}")
     ips = [f"198.51.100.{200 + i}" for i in range(4)]
     for ip in ips:
@@ -135,6 +141,7 @@ def test_1000_redirects_queued_then_written_by_worker():
 
 
 def test_replaying_5000_already_processed_messages_changes_no_row_counts():
+    require_rabbitmq()
     code = _seed_link()
     _purge_queue()
     try:
@@ -163,7 +170,7 @@ def test_replaying_5000_already_processed_messages_changes_no_row_counts():
             conn = pika.BlockingConnection(pika.URLParameters(settings.rabbitmq_url))
             try:
                 ch = conn.channel()
-                ch.queue_declare(queue=settings.clicks_queue_name, durable=True)
+                declare_clicks_queues(ch)
                 ch.confirm_delivery()
                 for eid, body in payloads:
                     ch.basic_publish(

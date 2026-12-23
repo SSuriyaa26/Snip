@@ -9,7 +9,8 @@ from ..auth_helpers import to_out
 from ..config import settings
 from ..database import get_db, paginate
 from ..deps import get_active_user, require_admin_or_coordinator
-from ..email import send_invite_link_email, send_reset_link_email, send_temp_password_email
+from ..email import build_invite_link_email, build_reset_link_email, build_temp_password_email
+from ..email_worker import dispatch_email_event, enqueue_email
 from ..models import Tenant, User
 from ..schemas import DisableIn, PageOut, Role, UserCreateIn, UserOut, UserWithTempPasswordOut
 from ..security import generate_temp_password, hash_password
@@ -23,7 +24,10 @@ class LinkSpec:
     minutes: int
     path: str
     label: str
-    sender: Callable[..., None]
+    template: str
+    priority: int
+    routing_key: str
+    builder: Callable[..., tuple[str, str]]
     revoked_only_limit: bool = False
 
 
@@ -32,7 +36,10 @@ INVITE_LINK = LinkSpec(
     minutes=tokens.INVITE_LINK_MINUTES,
     path="/auth/invite/accept",
     label="Invite link",
-    sender=send_invite_link_email,
+    template="invite_link",
+    priority=5,
+    routing_key="user.invited",
+    builder=build_invite_link_email,
     revoked_only_limit=True,
 )
 
@@ -41,7 +48,10 @@ RESET_LINK = LinkSpec(
     minutes=30,
     path="/auth/reset-password/link",
     label="Password reset link",
-    sender=send_reset_link_email,
+    template="reset_link",
+    priority=9,
+    routing_key="email.security.reset_link",
+    builder=build_reset_link_email,
 )
 
 BLOCKED_STATUS_ERRORS = {
@@ -103,11 +113,20 @@ def start_invite(
     out = to_out(target)
     target_email, target_name = target.email, target.name
     actor_name, tenant_name = actor.name, tenant.name
+    subject, body = build_temp_password_email(target_name, actor_name, tenant_name, temp, invite_url)
+    event, routing_key = enqueue_email(
+        db,
+        tenant_id=actor.tenant_id,
+        template="invite",
+        to=target_email,
+        subject=subject,
+        body=body,
+        priority=5,
+        routing_key="user.invited",
+    )
     db.commit()
 
-    background.add_task(
-        send_temp_password_email, target_email, target_name, actor_name, tenant_name, temp, invite_url
-    )
+    background.add_task(dispatch_email_event, event, routing_key)
     return UserWithTempPasswordOut(user=out, temporary_password=temp)
 
 
@@ -125,10 +144,21 @@ def send_user_link(
     raw = tokens.create_link(db, target, spec.token_type, minutes=spec.minutes)
     target_email, target_name = target.email, target.name
     actor_name, tenant_name = actor.name, tenant.name
+    url = f"{settings.base_url.rstrip('/')}{spec.path}?token={raw}"
+    subject, body = spec.builder(target_name, actor_name, tenant_name, url)
+    event, routing_key = enqueue_email(
+        db,
+        tenant_id=actor.tenant_id,
+        template=spec.template,
+        to=target_email,
+        subject=subject,
+        body=body,
+        priority=spec.priority,
+        routing_key=spec.routing_key,
+    )
     db.commit()
 
-    url = f"{settings.base_url.rstrip('/')}{spec.path}?token={raw}"
-    background.add_task(spec.sender, target_email, target_name, actor_name, tenant_name, url)
+    background.add_task(dispatch_email_event, event, routing_key)
     return {"message": f"{spec.label} sent to {target_email}."}
 
 

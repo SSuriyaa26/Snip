@@ -17,6 +17,7 @@ TEST_DB = Path("test_reports.sqlite3")
 os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DB}"
 
 import app.report_queue as report_queue_mod
+import app.report_storage as report_storage_mod
 import app.report_worker as report_worker_mod
 import app.routers.reports as reports_mod
 from app.config import settings
@@ -144,8 +145,23 @@ class _InMemoryChannel:
             self.broker.queues.setdefault(dlq, deque()).append((props, body))
 
 
-def test_post_reports_202_under_200ms_transitions_queued_running_ready_and_downloads(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "reports_dir", str(tmp_path / "reports"))
+def _wire_fake_minio(monkeypatch) -> dict[tuple[str, str], tuple[bytes, str]]:
+    store: dict[tuple[str, str], tuple[bytes, str]] = {}
+
+    def _put(bucket: str, key: str, data: bytes, *, content_type: str = "application/octet-stream") -> None:
+        store[(bucket, key)] = (data, content_type)
+
+    def _get(bucket: str, key: str) -> bytes | None:
+        entry = store.get((bucket, key))
+        return entry[0] if entry is not None else None
+
+    monkeypatch.setattr(report_storage_mod, "put_bytes", _put)
+    monkeypatch.setattr(report_storage_mod, "get_bytes", _get)
+    return store
+
+
+def test_post_reports_202_under_200ms_transitions_queued_running_ready_and_downloads(monkeypatch):
+    store = _wire_fake_minio(monkeypatch)
     monkeypatch.setattr(reports_mod, "publish_report_job", lambda _id: False)
     token, ws_id, link_id = _seed_data()
     headers = {"Authorization": f"Bearer {token}"}
@@ -163,6 +179,7 @@ def test_post_reports_202_under_200ms_transitions_queued_running_ready_and_downl
 
     client = TestClient(app)
     try:
+        assert client.get("/reports", headers=headers).status_code == 200
         t0 = time.perf_counter()
         create_resp = client.post("/reports", headers=headers, json={"workspace_id": ws_id, "format": "csv"})
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -217,13 +234,18 @@ def test_post_reports_202_under_200ms_transitions_queued_running_ready_and_downl
         dl_auth = client.get(f"/reports/{report_id}/download", headers=headers)
         assert dl_auth.status_code == 200
         assert dl_auth.text == dl_resp.text
+        assert len(store) == 1
+        (bucket, key), (_, ctype) = next(iter(store.items()))
+        assert bucket == settings.minio_reports_bucket
+        assert key.endswith(".csv")
+        assert ctype == "text/csv; charset=utf-8"
     finally:
         release_running.set()
-        _cleanup(tmp_path / "reports")
+        _cleanup()
 
 
-def test_report_download_returns_410_after_7_days(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "reports_dir", str(tmp_path / "reports"))
+def test_report_download_returns_410_after_7_days(monkeypatch):
+    _wire_fake_minio(monkeypatch)
     monkeypatch.setattr(reports_mod, "publish_report_job", lambda _id: False)
     token, _, _ = _seed_data()
     headers = {"Authorization": f"Bearer {token}"}
@@ -264,11 +286,11 @@ def test_report_download_returns_410_after_7_days(tmp_path, monkeypatch):
         expired_via_auth = client.get(f"/reports/{report_id}/download", headers=headers)
         assert expired_via_auth.status_code == 410
     finally:
-        _cleanup(tmp_path / "reports")
+        _cleanup()
 
 
-def test_report_worker_throws_3_times_marks_failed_and_routes_to_dlq(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "reports_dir", str(tmp_path / "reports"))
+def test_report_worker_throws_3_times_marks_failed_and_routes_to_dlq(monkeypatch):
+    _wire_fake_minio(monkeypatch)
     token, _, _ = _seed_data()
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -338,11 +360,11 @@ def test_report_worker_throws_3_times_marks_failed_and_routes_to_dlq(tmp_path, m
         assert body["attempts"] == 3
         assert "boom #3" in body["error"]
     finally:
-        _cleanup(tmp_path / "reports")
+        _cleanup()
 
 
-def test_report_worker_recovers_if_3rd_attempt_succeeds(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "reports_dir", str(tmp_path / "reports"))
+def test_report_worker_recovers_if_3rd_attempt_succeeds(monkeypatch):
+    _wire_fake_minio(monkeypatch)
     token, _, _ = _seed_data()
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -406,11 +428,11 @@ def test_report_worker_recovers_if_3rd_attempt_succeeds(tmp_path, monkeypatch):
         assert body["attempts"] == 3
         assert client.get(body["download_url"]).status_code == 200
     finally:
-        _cleanup(tmp_path / "reports")
+        _cleanup()
 
 
-def test_report_download_token_and_tenant_isolation(tmp_path, monkeypatch):
-    monkeypatch.setattr(settings, "reports_dir", str(tmp_path / "reports"))
+def test_report_download_token_and_tenant_isolation(monkeypatch):
+    _wire_fake_minio(monkeypatch)
     monkeypatch.setattr(reports_mod, "publish_report_job", lambda _id: False)
     token, _, _ = _seed_data()
     headers = {"Authorization": f"Bearer {token}"}
@@ -451,4 +473,4 @@ def test_report_download_token_and_tenant_isolation(tmp_path, monkeypatch):
         assert client.get(f"/reports/{report_id}/download?token=wrong").status_code == 403
         assert client.get(f"/reports/{report_id}/download").status_code == 401
     finally:
-        _cleanup(tmp_path / "reports")
+        _cleanup()

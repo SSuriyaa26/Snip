@@ -6,17 +6,15 @@ from datetime import timedelta
 import io
 import json
 import logging
-import signal
-import time
 
 import pika
-from pika.exceptions import AMQPError
 from sqlalchemy.orm import Session
 
 from .config import settings
-from .database import SessionLocal, init_db
+from .database import SessionLocal
 from .link_helpers import click_counts_by_link, scoped_links_query
 from .models import Link, Report, User
+from .rabbit import run_consumer
 from .report_queue import declare_report_queues
 from .report_storage import save_report
 from .tokens import as_utc, utc_now
@@ -230,52 +228,13 @@ def handle_report_delivery(
 
 def consume_reports(*, once: bool = False) -> None:
     """Consume report jobs from RabbitMQ, retrying up to 3 times before DLQ."""
-    init_db()
-    running = True
-
-    def _stop(_signum, _frame):
-        nonlocal running
-        running = False
-
-    signal.signal(signal.SIGINT, _stop)
-    signal.signal(signal.SIGTERM, _stop)
-
-    while running:
-        conn = None
-        try:
-            params = pika.URLParameters(settings.rabbitmq_url)
-            conn = pika.BlockingConnection(params)
-            ch = conn.channel()
-            declare_report_queues(ch)
-            ch.basic_qos(prefetch_count=1)
-
-            for method, props, body in ch.consume(
-                settings.reports_queue_name,
-                inactivity_timeout=0.5,
-            ):
-                if method is not None:
-                    handle_report_delivery(ch, method, props, body)
-
-                if not running:
-                    break
-                if once and method is None:
-                    q = ch.queue_declare(queue=settings.reports_queue_name, passive=True)
-                    if q.method.message_count == 0:
-                        break
-
-            if once or not running:
-                break
-        except AMQPError as exc:
-            if not running:
-                break
-            logger.warning("RabbitMQ connection error (%s); reconnecting in 2s", exc)
-            time.sleep(2)
-        finally:
-            if conn is not None and not conn.is_closed:
-                try:
-                    conn.close()
-                except AMQPError:
-                    pass
+    run_consumer(
+        queue_name=settings.reports_queue_name,
+        declare_fn=declare_report_queues,
+        on_message=handle_report_delivery,
+        once=once,
+        pika_module=pika,
+    )
 
 
 def main() -> None:

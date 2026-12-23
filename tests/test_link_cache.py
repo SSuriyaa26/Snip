@@ -16,6 +16,7 @@ from app.main import app
 from app.models import Tenant, User, Workspace
 from app.rate_limit import get_redis
 from app.security import create_token
+from conftest import require_redis
 
 
 def _seed_admin_and_workspace() -> tuple[int, str]:
@@ -40,7 +41,7 @@ def test_link_cache_dual_writes_prevent_stale_redirects(monkeypatch):
     code = "diwali-mix-test"
 
     redis_client = get_redis()
-    redis_client.ping()
+    require_redis(redis_client)
     redis_client.delete(f"link:{code}")
 
     # Skip background QR MinIO upload and RabbitMQ queue side effects in this unit test.

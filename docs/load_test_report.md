@@ -1,3 +1,14 @@
+# Module 2 Load Test Report
+
+**Load Levels Tested:** `10 / 300`, `40 / 600`, `80 / 800`, `160 / 1000` (Concurrency / Total Requests against `GET /{code}`)
+
+### Key Findings (PostgreSQL `rate_limits` vs. Redis Lua + Async Queue)
+- **PostgreSQL `rate_limits` (Run 2):** Broke/saturated at `concurrency=40` (`p95=1348.3 ms`, `76.8 RPS`), with `7 / 7` → `8 / 10` row lock waits and `54`, `88`, `65`, `23` dead tuples in `rate_limits` across the 4 load levels.
+- **Redis Lua Sliding Window (Run 1):** Eliminated row lock waits (`0 / 0`) and `rate_limits` dead tuples (`N/A`), improving concurrency 10/40/80/160 RPS (`163.0 / 88.1 / 78.2 / 72.0`), saturating at `concurrency=40` (`p95=1319.8 ms`).
+- **Redis Link Cache + Redis Lua + RabbitMQ `clicks.write` (Run 5c):** Achieved the fastest redirect performance (`190.0 RPS` at conc 10 with `p95=171.9 ms`, `141.7 RPS` at conc 40 with `p95=751.0 ms`), reduced DB connections in use to `0 / 9`, and pushed the saturation point to `concurrency=80` (`p95=2100.0 ms`, `0` failures across all 2,700 requests).
+
+---
+
 ## Load Test Report — Run 1: Redis Lua Sliding Window
 
 | Level (Conc / Reqs) | RPS | p50 (ms) | p95 (ms) | DB Conns (busy / total) | Row Lock Waits (peak / samples) | `rate_limits` Dead Tuples | `clicks` Dead Tuples | 302 / 429 / Fail |

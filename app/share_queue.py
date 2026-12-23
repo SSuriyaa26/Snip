@@ -1,25 +1,29 @@
 """RabbitMQ publisher for link-sharing events."""
 
 import json
-import logging
-import threading
 
 import pika
-from pika.exceptions import AMQPError
 
 from .config import settings
-
-logger = logging.getLogger(__name__)
-
-_conn_lock = threading.Lock()
-_confirm_lock = threading.Lock()
-_conn: pika.Connection | None = None
-_channel = None
-_pending: dict[int, tuple[threading.Event, list[bool]]] = {}
+from .rabbit import RabbitPublisher, declare_retry_queues, retry_queue_name
 
 
-def declare_share_queues(channel) -> None:
-    """Declare durable dead-letter and link-share event queues."""
+def share_retry_queue_name(delay_seconds: float) -> str:
+    """Return the durable retry queue name for a given share-event TTL delay."""
+    return retry_queue_name(settings.share_events_queue_name, delay_seconds)
+
+
+def declare_share_queues(
+    channel,
+    *,
+    retry_delays: tuple[float, ...] | list[float] | None = None,
+) -> None:
+    """Declare durable DLQ, main link-share queue, and TTL retry queues."""
+    delays = (
+        tuple(retry_delays)
+        if retry_delays is not None
+        else tuple(settings.share_event_retry_delays_seconds)
+    )
     channel.queue_declare(queue=settings.share_events_dlq_name, durable=True)
     channel.queue_declare(
         queue=settings.share_events_queue_name,
@@ -29,61 +33,18 @@ def declare_share_queues(channel) -> None:
             "x-dead-letter-routing-key": settings.share_events_dlq_name,
         },
     )
+    declare_retry_queues(
+        channel,
+        prefix=settings.share_events_queue_name,
+        target_queue=settings.share_events_queue_name,
+        delays=delays,
+    )
 
 
-def _fail_pending() -> None:
-    with _confirm_lock:
-        items = list(_pending.values())
-        _pending.clear()
-    for ev, status in items:
-        status[0] = False
-        ev.set()
-
-
-def _on_confirm(method_frame) -> None:
-    tag = method_frame.method.delivery_tag
-    ok = isinstance(method_frame.method, pika.spec.Basic.Ack)
-    multiple = method_frame.method.multiple
-    with _confirm_lock:
-        if multiple:
-            tags = [k for k in _pending if k <= tag]
-            entries = [_pending.pop(k) for k in tags]
-        else:
-            entry = _pending.pop(tag, None)
-            entries = [entry] if entry is not None else []
-    for ev, status in entries:
-        status[0] = ok
-        ev.set()
-
-
-def _get_channel():
-    global _conn, _channel
-    with _conn_lock:
-        if _conn is not None and not _conn.is_closed and _channel is not None and _channel.is_open:
-            return _channel
-        _fail_pending()
-        params = pika.URLParameters(settings.rabbitmq_url)
-        params.socket_timeout = 2
-        _conn = pika.Connection(params, timeout=2)
-        _channel = _conn.channel()
-        declare_share_queues(_channel)
-        _channel.confirm_delivery(_on_confirm)
-        return _channel
-
-
-def close_thread_channel() -> None:
-    """Close the shared RabbitMQ share-event publisher connection, if open."""
-    global _conn, _channel
-    with _conn_lock:
-        conn = _conn
-        _conn = None
-        _channel = None
-    _fail_pending()
-    if conn is not None and not conn.is_closed:
-        try:
-            conn.close()
-        except AMQPError:
-            pass
+_publisher = RabbitPublisher(declare_share_queues, "share event")
+_on_confirm = _publisher.on_confirm
+_get_channel = _publisher.get_channel
+close_thread_channel = _publisher.close
 
 
 def publish_share_event(event: dict) -> bool:
@@ -96,30 +57,11 @@ def publish_share_event(event: dict) -> bool:
         message_id=event_id,
         headers={"x-attempt": 1},
     )
-
-    for attempt in range(2):
-        ev = threading.Event()
-        status = [False]
-
-        def on_publish(tag: int) -> None:
-            with _confirm_lock:
-                _pending[tag] = (ev, status)
-
-        try:
-            ch = _get_channel()
-            ch.basic_publish(
-                exchange="",
-                routing_key=settings.share_events_queue_name,
-                body=payload,
-                properties=props,
-                mandatory=True,
-                on_publish=on_publish,
-            )
-            if ev.wait(timeout=2.0) and status[0]:
-                return True
-            raise AMQPError("Share event publish confirm timed out or was nacked")
-        except (AMQPError, TimeoutError, RuntimeError) as exc:
-            close_thread_channel()
-            if attempt == 1:
-                logger.warning("RabbitMQ unavailable for share event %s, running locally: %s", event_id, exc)
-    return False
+    return _publisher.publish(
+        exchange="",
+        routing_key=settings.share_events_queue_name,
+        body=payload,
+        properties=props,
+        item_label=event_id,
+        channel_getter=lambda: _get_channel(),
+    )

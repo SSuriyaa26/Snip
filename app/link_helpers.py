@@ -1,6 +1,6 @@
 import hashlib
 import hmac
-from datetime import datetime, timezone
+from datetime import datetime
 
 from fastapi import HTTPException, Request
 from sqlalchemy import func
@@ -11,9 +11,7 @@ from .database import paginate
 from .models import Click, Link, LinkShare, User, Workspace, WorkspaceMember
 from .routers.workspaces import get_accessible_workspace
 from .schemas import LinkOut, PageOut
-from .tokens import as_utc
-
-TRASH_RETENTION_DAYS = 30
+from .tokens import as_utc, utc_now
 
 
 def extract_referrer(request: Request) -> str | None:
@@ -62,8 +60,8 @@ def build_link_out(
     base_url = base or settings.short_base_url.rstrip("/")
     days_left = None
     if link.deleted_at is not None:
-        current = now or datetime.now(timezone.utc)
-        days_left = max(0, TRASH_RETENTION_DAYS - (current - as_utc(link.deleted_at)).days)
+        current = now or utc_now()
+        days_left = max(0, settings.trash_retention_days - (current - as_utc(link.deleted_at)).days)
     return LinkOut(
         id=link.id,
         workspace_id=link.workspace_id,
@@ -73,6 +71,8 @@ def build_link_out(
         short_url=f"{base_url}/{link.code}",
         destination_url=link.destination_url,
         title=link.title,
+        rate_limit_per_link=link.rate_limit_per_link,
+        rate_limit_per_ip_per_link=link.rate_limit_per_ip_per_link,
         owner_id=link.created_by,
         owner=owner_name,
         owner_status=owner_status,
@@ -124,7 +124,7 @@ def serialize_links(
         for uid, name, status in db.query(User.id, User.name, User.status).filter(User.id.in_(user_ids)).all()
     }
     counts = click_counts_by_link(db, [l.id for l in links])
-    now = datetime.now(timezone.utc)
+    now = utc_now()
     base = settings.short_base_url.rstrip("/")
     return [
         build_link_out(
@@ -174,7 +174,7 @@ def get_link_and_workspace(
             .filter(LinkShare.link_id == link.id, LinkShare.user_id == user.id)
             .first()
         )
-        if share and (share.expires_at is None or as_utc(share.expires_at) > datetime.now(timezone.utc)):
+        if share and (share.expires_at is None or as_utc(share.expires_at) > utc_now()):
             return link, workspace
     raise HTTPException(404, "Link not found")
 

@@ -154,6 +154,8 @@ class LinkCreateIn(BaseModel):
     workspace_id: int
     name: str | None = Field(default=None, max_length=120)
     title: str | None = Field(default=None, max_length=200)
+    rate_limit_per_link: int | None = Field(default=None, ge=1)
+    rate_limit_per_ip_per_link: int | None = Field(default=None, ge=1)
 
     @field_validator("destination_url")
     @classmethod
@@ -178,6 +180,8 @@ class LinkCreateIn(BaseModel):
 class LinkUpdateIn(BaseModel):
     destination_url: str | None = None
     title: str | None = Field(default=None, max_length=200)
+    rate_limit_per_link: int | None = Field(default=None, ge=1)
+    rate_limit_per_ip_per_link: int | None = Field(default=None, ge=1)
 
     @field_validator("destination_url")
     @classmethod
@@ -206,6 +210,8 @@ class LinkOut(BaseModel):
     short_url: str
     destination_url: str
     title: str | None = None
+    rate_limit_per_link: int | None = None
+    rate_limit_per_ip_per_link: int | None = None
     owner_id: int
     owner: str = ""
     owner_status: str = "active"
@@ -289,3 +295,25 @@ class AuditLogOut(BaseModel):
     action: str
     details: str | None = None
     created_at: datetime
+
+
+class EmailDeliveryOut(BaseModel):
+    id: int
+    event_id: str
+    template: str
+    recipient_email: str
+    subject: str
+    priority: int
+    attempts: int
+    max_attempts: int
+    last_smtp_response: str | None = None
+    next_retry_at: datetime | None = None
+    status: str
+    created_at: datetime
+    sent_at: datetime | None = None
+
+
+class EmailLogPageOut(PageOut[EmailDeliveryOut]):
+    sent_24h: int = 0
+    retrying_count: int = 0
+    failed_count: int = 0
