@@ -8,18 +8,26 @@ import json
 import logging
 
 import pika
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from .config import settings
 from .database import SessionLocal
 from .link_helpers import click_counts_by_link, scoped_links_query
-from .models import Link, Report, User
+from .models import Link, LinkShare, Report, User, Workspace
 from .rabbit import run_consumer
 from .report_queue import declare_report_queues
 from .report_storage import save_report
 from .tokens import as_utc, utc_now
 
 logger = logging.getLogger(__name__)
+
+
+def _csv_cell(value):
+    """Prefix leading formula characters so spreadsheet apps do not execute CSV text."""
+    if isinstance(value, str) and value and value[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{value}"
+    return value
 
 
 def _build_report_payload(
@@ -35,6 +43,25 @@ def _build_report_payload(
     if link_id is not None:
         query = query.filter(Link.id == link_id)
     rows = query.order_by(Link.id.desc()).all()
+
+    # Viewers can request a report for a single LinkShare'd link outside their workspaces.
+    if not rows and creator.role == "viewer" and link_id is not None:
+        now = utc_now()
+        shared_q = (
+            db.query(Link, Workspace.name)
+            .join(Workspace, Workspace.id == Link.workspace_id)
+            .join(LinkShare, LinkShare.link_id == Link.id)
+            .filter(
+                Link.id == link_id,
+                Link.deleted_at.is_(None),
+                Workspace.tenant_id == creator.tenant_id,
+                LinkShare.user_id == creator.id,
+                or_(LinkShare.expires_at.is_(None), LinkShare.expires_at > now),
+            )
+        )
+        if workspace_id is not None:
+            shared_q = shared_q.filter(Link.workspace_id == workspace_id)
+        rows = shared_q.all()
 
     counts = click_counts_by_link(db, [link.id for link, _ in rows])
     base = settings.short_base_url.rstrip("/")
@@ -81,15 +108,15 @@ def _build_report_payload(
     for r in records:
         writer.writerow(
             [
-                r["link_id"],
-                r["code"],
-                r["short_url"],
-                r["title"],
-                r["destination_url"],
-                r["workspace_id"],
-                r["workspace_name"],
-                r["click_count"],
-                r["created_at"],
+                _csv_cell(r["link_id"]),
+                _csv_cell(r["code"]),
+                _csv_cell(r["short_url"]),
+                _csv_cell(r["title"]),
+                _csv_cell(r["destination_url"]),
+                _csv_cell(r["workspace_id"]),
+                _csv_cell(r["workspace_name"]),
+                _csv_cell(r["click_count"]),
+                _csv_cell(r["created_at"]),
             ]
         )
     return buf.getvalue().encode("utf-8")
@@ -106,13 +133,29 @@ def generate_report(report_id: int, *, attempt: int | None = None) -> str:
         creator = db.get(User, report.created_by)
         if creator is None:
             raise LookupError(f"Report creator {report.created_by} not found")
+        if creator.status in ("disabled", "invite_revoked"):
+            raise PermissionError(f"Report creator {report.created_by} is disabled")
 
-        report.status = "running"
-        if report.started_at is None:
-            report.started_at = utc_now()
-        report.attempts = attempt if attempt is not None else (report.attempts + 1)
+        # Atomically claim the queued report so two workers do not generate it concurrently.
+        now = utc_now()
+        claimed = (
+            db.query(Report)
+            .filter(Report.id == report_id, Report.status == "queued")
+            .update(
+                {
+                    "status": "running",
+                    "started_at": report.started_at if report.started_at is not None else now,
+                    "attempts": attempt if attempt is not None else (report.attempts + 1),
+                },
+                synchronize_session=False,
+            )
+        )
         db.commit()
+        if claimed == 0:
+            cur_status = db.query(Report.status).filter(Report.id == report_id).scalar()
+            return cur_status or "running"
 
+        db.refresh(report)
         workspace_id = report.workspace_id
         link_id = report.link_id
         fmt = report.format
@@ -139,6 +182,11 @@ def generate_report(report_id: int, *, attempt: int | None = None) -> str:
             return "ready"
         except Exception:
             db.rollback()
+            # Reset to queued so the next retry attempt can claim it cleanly.
+            db.query(Report).filter(Report.id == report_id, Report.status == "running").update(
+                {"status": "queued"}, synchronize_session=False
+            )
+            db.commit()
             raise
 
 
@@ -234,6 +282,7 @@ def consume_reports(*, once: bool = False) -> None:
         on_message=handle_report_delivery,
         once=once,
         pika_module=pika,
+        connection_name="snip-report-worker",
     )
 
 

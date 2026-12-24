@@ -10,11 +10,11 @@ import pika
 
 from .config import settings
 from .database import SessionLocal, insert_ignore_stmt
-from .email import build_link_shared_email
+from .email import build_link_shared_email, format_link_label
 from .email_queue import publish_email_event
-from .email_worker import run_email_fallback
+from .email_worker import email_delivery_values, run_email_fallback
 from .models import AuditLog, EmailDelivery, Notification
-from .rabbit import run_consumer
+from .rabbit import publish_retry_message, run_consumer
 from .share_queue import declare_share_queues, share_retry_queue_name
 
 logger = logging.getLogger(__name__)
@@ -46,7 +46,7 @@ def process_share_event(event: dict) -> dict[str, bool]:
     )
     exp_iso = parsed_exp.isoformat() if parsed_exp is not None else None
 
-    label = f"{link_title} (/{link_code})" if link_title else f"/{link_code}"
+    label = format_link_label(link_code, link_title)
     exp_note = f" (until {exp_iso[:10]})" if exp_iso else ""
     link_url = f"{settings.base_url.rstrip('/')}/links/{link_id}"
     email_subject, email_body = build_link_shared_email(
@@ -113,18 +113,17 @@ def process_share_event(event: dict) -> dict[str, bool]:
             insert_ignore_stmt(
                 dialect,
                 EmailDelivery,
-                {
-                    "tenant_id": tenant_id,
-                    "event_id": event_id,
-                    "template": "link_shared",
-                    "recipient_email": target_email,
-                    "subject": email_subject[:300],
-                    "priority": 5,
-                    "attempts": 0,
-                    "max_attempts": settings.email_max_attempts,
-                    "payload_json": json.dumps(email_event, separators=(",", ":")),
-                    "status": "queued",
-                },
+                email_delivery_values(
+                    tenant_id=tenant_id,
+                    event_id=event_id,
+                    template="link_shared",
+                    to=target_email,
+                    subject=email_subject,
+                    body=email_body,
+                    priority=5,
+                    routing_key="email.link_shared",
+                    status="pending_dispatch",
+                ),
                 ["event_id"],
             )
         )
@@ -132,10 +131,21 @@ def process_share_event(event: dict) -> dict[str, bool]:
         created_notif = (notif_res.rowcount or 0) > 0
         created_audit = (audit_res.rowcount or 0) > 0
         claimed_email = (email_res.rowcount or 0) > 0
+        needs_dispatch = claimed_email
+        if not claimed_email:
+            # Recover if a previous worker committed the row and crashed before publishing to email.send.
+            cur_status = db.query(EmailDelivery.status).filter(EmailDelivery.event_id == event_id).scalar()
+            needs_dispatch = cur_status == "pending_dispatch"
 
     sent_email = False
-    if claimed_email:
+    if needs_dispatch:
         if publish_email_event(email_event, routing_key="email.link_shared", attempt=1):
+            with SessionLocal() as status_db:
+                status_db.query(EmailDelivery).filter(
+                    EmailDelivery.event_id == event_id,
+                    EmailDelivery.status == "pending_dispatch",
+                ).update({"status": "queued"}, synchronize_session=False)
+                status_db.commit()
             sent_email = True
         else:
             try:
@@ -201,22 +211,15 @@ def handle_share_delivery(
         logger.warning("Share event %s attempt %s/%s failed: %s", event["event_id"], attempt, limit, exc)
         if attempt < limit and (attempt - 1) < len(delays):
             delay_s = delays[attempt - 1]
-            next_headers = dict(headers)
-            next_headers["x-attempt"] = attempt + 1
-            retry_props = pika.BasicProperties(
-                content_type="application/json",
-                delivery_mode=pika.DeliveryMode.Persistent,
-                message_id=str(event["event_id"]),
-                headers=next_headers,
-            )
-            channel.basic_publish(
-                exchange="",
+            publish_retry_message(
+                channel,
+                method,
+                props,
+                body,
                 routing_key=share_retry_queue_name(delay_s),
-                body=body,
-                properties=retry_props,
-                mandatory=True,
+                next_attempt=attempt + 1,
+                message_id=str(event["event_id"]),
             )
-            channel.basic_ack(delivery_tag=method.delivery_tag)
             return "retried"
 
         channel.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
@@ -231,6 +234,7 @@ def consume_share_events(*, once: bool = False) -> None:
         on_message=handle_share_delivery,
         once=once,
         pika_module=pika,
+        connection_name="snip-share-worker",
     )
 
 

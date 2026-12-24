@@ -120,6 +120,14 @@ def test_idempotency_key_conflict_expiry_and_user_isolation(monkeypatch):
         )
         assert r_diff.status_code == 422
 
+        # Different rate limit override with same key within 24h -> 422
+        r_diff_rl = client.post(
+            "/links",
+            headers=h1,
+            json={"destination_url": "https://acme.in/a", "workspace_id": ws_id, "rate_limit_per_link": 50},
+        )
+        assert r_diff_rl.status_code == 422
+
         # Different user with same key -> isolated, creates separate link
         h2 = {"Authorization": f"Bearer {tok2}", "Idempotency-Key": "shared-key"}
         r2 = client.post("/links", headers=h2, json=p1)

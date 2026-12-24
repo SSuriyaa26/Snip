@@ -2,13 +2,12 @@ import uuid
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse
-from sqlalchemy.exc import IntegrityError
 
-from ..click_queue import publish_click
+from ..click_queue import persist_click_fallback, publish_click
 from ..database import SessionLocal
 from ..link_cache import cache_link, get_cached_link_entry
 from ..link_helpers import extract_referrer, hash_client_ip
-from ..models import Click, Link
+from ..models import Link
 from ..rate_limit import check_redirect_rate_limit
 from ..tokens import utc_now
 
@@ -85,12 +84,13 @@ def redirect_to_destination(code: str, request: Request):
         referrer=referrer,
         ip_hash=ip_hash,
     ):
-        with SessionLocal() as db:
-            db.add(Click(event_id=event_id, link_id=link_id, timestamp=now, referrer=referrer, ip_hash=ip_hash))
-            try:
-                db.commit()
-            except IntegrityError:
-                db.rollback()
+        persist_click_fallback(
+            event_id=event_id,
+            link_id=link_id,
+            timestamp=now,
+            referrer=referrer,
+            ip_hash=ip_hash,
+        )
 
     return RedirectResponse(
         url=destination_url,

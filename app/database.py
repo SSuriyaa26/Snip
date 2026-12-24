@@ -29,6 +29,7 @@ def init_db(target_engine=None) -> None:
         link_alters = {
             "rate_limit_per_link": "ALTER TABLE links ADD COLUMN rate_limit_per_link INTEGER",
             "rate_limit_per_ip_per_link": "ALTER TABLE links ADD COLUMN rate_limit_per_ip_per_link INTEGER",
+            "delete_version": "ALTER TABLE links ADD COLUMN delete_version INTEGER NOT NULL DEFAULT 0",
         }
         missing_link_cols = [sql for col, sql in link_alters.items() if col not in lcols]
         if missing_link_cols:
@@ -68,14 +69,23 @@ def init_db(target_engine=None) -> None:
             "attempts": "ALTER TABLE email_deliveries ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
             "max_attempts": "ALTER TABLE email_deliveries ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 4",
             "last_smtp_response": "ALTER TABLE email_deliveries ADD COLUMN last_smtp_response VARCHAR(500)",
-            "next_retry_at": "ALTER TABLE email_deliveries ADD COLUMN next_retry_at TIMESTAMP",
-            "payload_json": "ALTER TABLE email_deliveries ADD COLUMN payload_json VARCHAR(4000)",
+            "next_retry_at": (
+                "ALTER TABLE email_deliveries ADD COLUMN next_retry_at TIMESTAMPTZ"
+                if eng.dialect.name == "postgresql"
+                else "ALTER TABLE email_deliveries ADD COLUMN next_retry_at TIMESTAMP"
+            ),
+            "payload_json": "ALTER TABLE email_deliveries ADD COLUMN payload_json TEXT",
         }
         missing = [sql for col, sql in alters.items() if col not in ecols]
         if missing:
             with eng.begin() as conn:
                 for sql in missing:
                     conn.execute(text(sql))
+        if eng.dialect.name == "postgresql" and "payload_json" in ecols:
+            pj_col = next((c for c in inspector.get_columns("email_deliveries") if c["name"] == "payload_json"), None)
+            if pj_col is not None and getattr(pj_col.get("type"), "length", None) is not None:
+                with eng.begin() as conn:
+                    conn.execute(text("ALTER TABLE email_deliveries ALTER COLUMN payload_json TYPE TEXT"))
 
 
 def get_db():

@@ -91,11 +91,14 @@ def publish_email_event(
 
 
 def remove_from_email_dlq(event_id: str) -> bool:
-    """Acknowledge and remove a matching event_id message from email.dlq, if present."""
+    """Acknowledge and remove all matching event_id copies from email.dlq, requeueing others."""
     conn = None
+    removed = False
+    requeue_tags: list[int] = []
     try:
         params = pika.URLParameters(settings.rabbitmq_url)
         params.socket_timeout = 2
+        params.client_properties = {"connection_name": "snip-email-dlq-cleanup"}
         conn = pika.BlockingConnection(params)
         ch = conn.channel()
         declare_email_topology(ch)
@@ -112,11 +115,15 @@ def remove_from_email_dlq(event_id: str) -> bool:
                     msg_event_id = None
             if msg_event_id == event_id:
                 ch.basic_ack(delivery_tag=method.delivery_tag)
-                return True
-        return False
+                removed = True
+            else:
+                requeue_tags.append(method.delivery_tag)
+        for tag in requeue_tags:
+            ch.basic_nack(delivery_tag=tag, requeue=True)
+        return removed
     except AMQPError as exc:
         logger.warning("Could not inspect email.dlq for %s: %s", event_id, exc)
-        return False
+        return removed
     finally:
         if conn is not None and not conn.is_closed:
             try:
@@ -126,11 +133,13 @@ def remove_from_email_dlq(event_id: str) -> bool:
 
 
 def retry_email_event(event: dict) -> bool:
-    """Remove any DLQ copy of event_id and republish directly to email.send."""
-    remove_from_email_dlq(str(event["event_id"]))
-    return publish_email_event(
+    """Republish directly to email.send first, then clear any matching copy from email.dlq."""
+    published = publish_email_event(
         event,
         routing_key=settings.email_queue_name,
         exchange="",
         attempt=1,
     )
+    if published:
+        remove_from_email_dlq(str(event["event_id"]))
+    return published

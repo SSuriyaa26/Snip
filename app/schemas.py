@@ -133,6 +133,7 @@ RESERVED_LINK_NAMES = {
     "reports",
     "notifications",
     "audit",
+    "emails",
     "docs",
     "redoc",
     "openapi.json",

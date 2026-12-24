@@ -12,9 +12,8 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..database import get_db, paginate
 from ..deps import get_active_user
-from ..link_cache import cache_link
+from ..link_cache import cache_link, cache_link_out
 from ..link_helpers import (
-    as_utc,
     build_link_out,
     get_link_and_workspace,
     get_link_for_write,
@@ -26,7 +25,7 @@ from ..link_helpers import (
 from ..models import IdempotencyRecord, Link, LinkShare, User, Workspace
 from ..qr_storage import create_qr, get_qr
 from ..schemas import LinkCreateIn, LinkOut, LinkUpdateIn, PageOut
-from ..tokens import utc_now
+from ..tokens import as_utc, utc_now
 from ..trash_queue import publish_trash_delay
 from . import links_clicks, links_shares
 from .workspaces import get_accessible_workspace
@@ -39,24 +38,22 @@ IDEMPOTENCY_TTL_HOURS = 24
 LINK_CREATE_SCOPE = "POST /links"
 
 
-def _cache_link_out(out: LinkOut, *, deleted: bool = False) -> None:
-    cache_link(
-        link_id=out.id,
-        code=out.code,
-        destination_url=out.destination_url,
-        deleted=deleted,
-        rate_limit_per_link=out.rate_limit_per_link,
-        rate_limit_per_ip_per_link=out.rate_limit_per_ip_per_link,
-    )
-
-
-def _link_request_hash(workspace_id: int, destination_url: str, name: str | None, title: str | None) -> str:
+def _link_request_hash(
+    workspace_id: int,
+    destination_url: str,
+    name: str | None,
+    title: str | None,
+    rate_limit_per_link: int | None = None,
+    rate_limit_per_ip_per_link: int | None = None,
+) -> str:
     payload = json.dumps(
         {
             "workspace_id": workspace_id,
             "destination_url": destination_url,
             "name": name,
             "title": title,
+            "rate_limit_per_link": rate_limit_per_link,
+            "rate_limit_per_ip_per_link": rate_limit_per_ip_per_link,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -113,7 +110,18 @@ def create_link(
     now = utc_now()
     title = data.title.strip() if data.title else None
     clean_key = idempotency_key.strip()[:128] if idempotency_key and idempotency_key.strip() else None
-    req_hash = _link_request_hash(ws_id, data.destination_url, data.name, title) if clean_key else None
+    req_hash = (
+        _link_request_hash(
+            ws_id,
+            data.destination_url,
+            data.name,
+            title,
+            data.rate_limit_per_link,
+            data.rate_limit_per_ip_per_link,
+        )
+        if clean_key
+        else None
+    )
 
     if clean_key and req_hash is not None:
         replay = _resolve_idempotent_link(db, user, ws_name, clean_key, req_hash, now, delete_expired=True)
@@ -172,7 +180,7 @@ def create_link(
 
     out = build_link_out(link, ws_name, owner_name, owner_status)
     db.commit()
-    _cache_link_out(out)
+    cache_link_out(out)
     background.add_task(create_qr, out.code)
     return out
 
@@ -269,7 +277,7 @@ def update_link(
     link.updated_at = utc_now()
     out = serialize_link(db, user, link, workspace.name)
     db.commit()
-    _cache_link_out(out)
+    cache_link_out(out)
     return out
 
 
@@ -285,6 +293,8 @@ def delete_link(
     rl_link, rl_ip_link = link.rate_limit_per_link, link.rate_limit_per_ip_per_link
     now = utc_now()
     link.deleted_at = now
+    next_delete_version = (link.delete_version or 0) + 1
+    link.delete_version = next_delete_version
     db.commit()
     cache_link(
         link_id=link_id_val,
@@ -294,7 +304,7 @@ def delete_link(
         rate_limit_per_link=rl_link,
         rate_limit_per_ip_per_link=rl_ip_link,
     )
-    background.add_task(publish_trash_delay, link_id_val, now)
+    background.add_task(publish_trash_delay, link_id_val, now, next_delete_version)
 
 
 @router.post("/{link_id}/restore", response_model=LinkOut)
@@ -308,7 +318,7 @@ def restore_link(link_id: int, user: User = Depends(get_active_user), db: Sessio
     link.updated_at = utc_now()
     out = serialize_link(db, user, link, workspace.name)
     db.commit()
-    _cache_link_out(out)
+    cache_link_out(out)
     return out
 
 

@@ -1,4 +1,6 @@
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
+import hashlib
+import json
 import uuid
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
@@ -12,10 +14,30 @@ from ..models import LinkShare, User
 from ..schemas import LinkShareIn, LinkShareOut
 from ..share_queue import publish_share_event
 from ..share_worker import run_share_event_fallback
+from ..tokens import utc_now
 
 router = APIRouter()
 
 DEFAULT_SHARE_DAYS = 30
+
+
+def _share_event_id(
+    *,
+    tenant_id: int,
+    actor_id: int,
+    link_id: int,
+    target_user_id: int,
+    idempotency_key: str | None,
+) -> str:
+    """Build a collision-free 64-char event_id scoped to tenant, actor, link, target, and key."""
+    clean_key = idempotency_key.strip() if idempotency_key else ""
+    if not clean_key:
+        return uuid.uuid4().hex
+    raw = json.dumps(
+        ["link_shared", tenant_id, actor_id, link_id, target_user_id, clean_key],
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _dispatch_share_event(event: dict) -> None:
@@ -26,7 +48,7 @@ def _dispatch_share_event(event: dict) -> None:
 @router.get("/{link_id}/shares", response_model=list[LinkShareOut])
 def list_link_shares(link_id: int, user: User = Depends(get_active_user), db: Session = Depends(get_db)):
     link, _ = get_link_and_workspace(db, user, link_id)
-    now = datetime.now(timezone.utc)
+    now = utc_now()
     rows = (
         db.query(LinkShare, User)
         .join(User, User.id == LinkShare.user_id)
@@ -64,7 +86,7 @@ def share_link(
     expires_at = (
         data.expires_at
         if "expires_at" in data.model_fields_set
-        else datetime.now(timezone.utc) + timedelta(days=DEFAULT_SHARE_DAYS)
+        else utc_now() + timedelta(days=DEFAULT_SHARE_DAYS)
     )
     existing = (
         db.query(LinkShare)
@@ -77,7 +99,13 @@ def share_link(
         existing.expires_at = expires_at
 
     event = {
-        "event_id": (idempotency_key.strip()[:64] if idempotency_key and idempotency_key.strip() else uuid.uuid4().hex),
+        "event_id": _share_event_id(
+            tenant_id=user.tenant_id,
+            actor_id=user.id,
+            link_id=link.id,
+            target_user_id=target.id,
+            idempotency_key=idempotency_key,
+        ),
         "type": "link_shared",
         "tenant_id": user.tenant_id,
         "actor_id": user.id,

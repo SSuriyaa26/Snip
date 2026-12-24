@@ -5,10 +5,11 @@ from pathlib import Path
 from .config import settings
 from .minio_storage import get_bytes, put_bytes
 
-_CONTENT_TYPES = {
-    ".csv": "text/csv; charset=utf-8",
-    ".json": "application/json",
+REPORT_MEDIA_TYPES = {
+    "csv": "text/csv; charset=utf-8",
+    "json": "application/json",
 }
+_CONTENT_TYPES = {f".{ext}": ctype for ext, ctype in REPORT_MEDIA_TYPES.items()}
 
 
 def _safe_key(storage_key: str) -> str:

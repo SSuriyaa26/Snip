@@ -1,4 +1,4 @@
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, UniqueConstraint, func
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
 
 from .database import Base
 
@@ -101,6 +101,7 @@ class Link(Base):
     rate_limit_per_link = Column(Integer, nullable=True)
     rate_limit_per_ip_per_link = Column(Integer, nullable=True)
     deleted_at = Column(DateTime(timezone=True), index=True, nullable=True)
+    delete_version = Column(Integer, default=0, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
@@ -192,7 +193,7 @@ class EmailDelivery(Base):
     max_attempts = Column(Integer, default=4, nullable=False)
     last_smtp_response = Column(String(500), nullable=True)
     next_retry_at = Column(DateTime(timezone=True), nullable=True)
-    payload_json = Column(String(4000), nullable=True)
+    payload_json = Column(Text, nullable=True)
     status = Column(String(20), default="sending", index=True, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     sent_at = Column(DateTime(timezone=True), nullable=True)

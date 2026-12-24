@@ -330,6 +330,90 @@ def test_share_link_local_fallback_with_idempotency_key(monkeypatch):
         _cleanup()
 
 
+def test_same_idempotency_key_does_not_collide_across_links_users_or_tenants(monkeypatch):
+    ctx = _seed_share_context()
+    sent_emails: list[dict] = []
+    monkeypatch.setattr(links_shares_mod, "publish_share_event", lambda _e: False)
+    monkeypatch.setattr(share_worker_mod, "publish_email_event", lambda _e, **_kw: False)
+    monkeypatch.setattr(
+        email_worker_mod,
+        "send_email_with_response",
+        lambda *, to, subject, body, timeout=None: sent_emails.append({"to": to, "subject": subject}) or "250 OK",
+    )
+
+    with SessionLocal() as db:
+        admin = db.get(User, ctx["admin_id"])
+        ws_id = db.get(Link, ctx["link_id"]).workspace_id
+        second_link = Link(
+            workspace_id=ws_id,
+            created_by=admin.id,
+            code="promo27",
+            title="Promo 2027",
+            destination_url="https://example.com/promo27",
+        )
+        db.add(second_link)
+
+        other_tenant = Tenant(name="OtherCo", domain="other.test")
+        db.add(other_tenant)
+        db.flush()
+        other_admin = User(
+            tenant_id=other_tenant.id,
+            name="Other Admin",
+            email="admin@other.test",
+            role="admin",
+            status="active",
+        )
+        other_tenant_viewer = User(
+            tenant_id=other_tenant.id,
+            name="Tenant B Viewer",
+            email="viewer@other.test",
+            role="viewer",
+            status="active",
+        )
+        db.add_all([other_admin, other_tenant_viewer])
+        db.flush()
+        other_ws = Workspace(tenant_id=other_tenant.id, name="OtherWS", created_by=other_admin.id)
+        db.add(other_ws)
+        db.flush()
+        other_link = Link(
+            workspace_id=other_ws.id,
+            created_by=other_admin.id,
+            code="other1",
+            title="Other Promo",
+            destination_url="https://other.test/promo",
+        )
+        db.add(other_link)
+        db.commit()
+        second_link_id = second_link.id
+        other_admin_token = create_token(other_admin.id)
+        other_tenant_viewer_id = other_tenant_viewer.id
+        other_link_id = other_link.id
+
+    client = TestClient(app)
+    shared_key = "share-1"
+    try:
+        admin_headers = {"Authorization": f"Bearer {ctx['admin_token']}", "Idempotency-Key": shared_key}
+        other_headers = {"Authorization": f"Bearer {other_admin_token}", "Idempotency-Key": shared_key}
+
+        # Share link 1 twice with same key -> deduped to 1 notification/email/audit
+        assert client.post(f"/links/{ctx['link_id']}/shares", headers=admin_headers, json={"user_id": ctx["viewer_id"]}).status_code == 200
+        assert client.post(f"/links/{ctx['link_id']}/shares", headers=admin_headers, json={"user_id": ctx["viewer_id"]}).status_code == 200
+
+        # Share link 2 with the exact same key -> must NOT collide with link 1
+        assert client.post(f"/links/{second_link_id}/shares", headers=admin_headers, json={"user_id": ctx["viewer_id"]}).status_code == 200
+
+        # Tenant B shares its link with the exact same key -> must NOT collide with Tenant A
+        assert client.post(f"/links/{other_link_id}/shares", headers=other_headers, json={"user_id": other_tenant_viewer_id}).status_code == 200
+
+        assert len(sent_emails) == 3
+        with SessionLocal() as db:
+            assert db.query(Notification).count() == 3
+            assert db.query(AuditLog).count() == 3
+            assert db.query(EmailDelivery).count() == 3
+    finally:
+        _cleanup()
+
+
 def test_share_email_routes_through_email_send_with_retry_payload(monkeypatch):
     ctx = _seed_share_context()
     published_emails: list[tuple[dict, str, int]] = []
@@ -375,9 +459,23 @@ def test_share_email_routes_through_email_send_with_retry_payload(monkeypatch):
             row = db.query(EmailDelivery).filter(EmailDelivery.event_id == "share-evt-email-queue-1").one()
             assert row.status == "queued"
             assert row.max_attempts == settings.email_max_attempts
-            assert json.loads(row.payload_json)["to"] == ctx["viewer_email"]
+            saved_payload = json.loads(row.payload_json)
+            assert "body" in saved_payload
+            assert "to" not in saved_payload
+            assert row.recipient_email == ctx["viewer_email"]
             assert db.query(Notification).count() == 1
             assert db.query(AuditLog).count() == 1
+
+            # Simulate a row left in pending_dispatch after a worker crash before publish
+            row.status = "pending_dispatch"
+            db.commit()
+
+        res3 = process_share_event(event)
+        assert res3 == {"notification_created": False, "audit_created": False, "email_sent": True}
+        assert len(published_emails) == 2
+        with SessionLocal() as db:
+            row = db.query(EmailDelivery).filter(EmailDelivery.event_id == "share-evt-email-queue-1").one()
+            assert row.status == "queued"
     finally:
         _cleanup()
 

@@ -272,13 +272,9 @@ def test_report_download_returns_410_after_7_days(monkeypatch):
         assert ok_resp.json()["total_links"] == 1
         assert ok_resp.json()["total_clicks"] == 3
 
-        # Simulate > 7 days passing (expires_at in the past)
-        with SessionLocal() as db:
-            rep = db.get(Report, report_id)
-            assert rep is not None
-            rep.completed_at = datetime.now(timezone.utc) - timedelta(days=7, seconds=1)
-            rep.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
-            db.commit()
+        # Freeze clock > 7 days in the future and confirm download returns 410
+        future_now = datetime.now(timezone.utc) + timedelta(days=7, seconds=2)
+        monkeypatch.setattr(reports_mod, "utc_now", lambda: future_now)
 
         expired_via_link = client.get(ready_data["download_url"])
         assert expired_via_link.status_code == 410

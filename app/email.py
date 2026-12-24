@@ -24,13 +24,13 @@ def send_email_with_response(
         refused = server.send_message(msg)
         if refused:
             raise smtplib.SMTPRecipientsRefused(refused)
-        code, resp = server.noop()
-        text = resp.decode(errors="replace") if isinstance(resp, bytes) else str(resp)
-        return f"{code} {text}".strip()[:500] if code else "250 OK"
+        # Do not issue a follow-up NOOP after DATA succeeds: a disconnect there would trigger a duplicate retry.
+        return "250 OK"
 
 
-def send_email(to: str, subject: str, body: str) -> None:
-    send_email_with_response(to, subject, body)
+def format_link_label(link_code: str, link_title: str | None) -> str:
+    """Return a concise human-readable label for a short link."""
+    return f"{link_title} (/{link_code})" if link_title else f"/{link_code}"
 
 
 def build_otp_email(code: str, purpose: str) -> tuple[str, str]:
@@ -114,7 +114,7 @@ def build_link_shared_email(
     link_url: str,
     expires_at: datetime | None = None,
 ) -> tuple[str, str]:
-    label = f"{link_title} (/{link_code})" if link_title else f"/{link_code}"
+    label = format_link_label(link_code, link_title)
     expiry_note = (
         f"Access ends on {expires_at.date().isoformat()}."
         if expires_at is not None
@@ -129,23 +129,3 @@ def build_link_shared_email(
             f"{expiry_note}\n"
         ),
     )
-
-
-def send_link_shared_email(
-    to: str,
-    name: str,
-    sharer_name: str,
-    link_code: str,
-    link_title: str | None,
-    link_url: str,
-    expires_at: datetime | None = None,
-) -> None:
-    subject, body = build_link_shared_email(
-        name=name,
-        sharer_name=sharer_name,
-        link_code=link_code,
-        link_title=link_title,
-        link_url=link_url,
-        expires_at=expires_at,
-    )
-    send_email(to, subject=subject, body=body)

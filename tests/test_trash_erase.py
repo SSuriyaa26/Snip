@@ -152,12 +152,18 @@ def _wire_broker(monkeypatch, broker: _InMemoryTrashBroker):
 
     monkeypatch.setattr(trash_worker_mod.pika, "BlockingConnection", lambda _params: _FakeBlockingConn())
     monkeypatch.setattr(trash_worker_mod, "delete_cached_link", lambda _code: None)
+    monkeypatch.setattr(trash_worker_mod, "_delete_qr_object", lambda _code: None)
     monkeypatch.setattr(links_router_mod, "cache_link", lambda **_kw: None)
 
-    def _publish(link_id: int, deleted_at: datetime) -> bool:
-        payload = json.dumps(
-            {"event_id": f"trash-{link_id}-{deleted_at.timestamp()}", "link_id": link_id, "deleted_at": deleted_at.isoformat()}
-        ).encode("utf-8")
+    def _publish(link_id: int, deleted_at: datetime, delete_version: int | None = None) -> bool:
+        body_dict = {
+            "event_id": f"trash-{link_id}-{delete_version}-{deleted_at.timestamp()}",
+            "link_id": link_id,
+            "deleted_at": deleted_at.isoformat(),
+        }
+        if delete_version is not None:
+            body_dict["delete_version"] = delete_version
+        payload = json.dumps(body_dict).encode("utf-8")
         ch.basic_publish(
             exchange="",
             routing_key=settings.trash_delay_queue_name,
@@ -249,9 +255,8 @@ def test_delete_restore_delete_again_skips_older_message_only_erases_newer(monke
         broker.expire_delay_queue()
         msg1_props, msg1_body = broker.queues[settings.trash_erase_queue_name].popleft()
 
-        # Restore, wait briefly so 2nd delete timestamp differs by > 1s, then delete again
+        # Restore and immediately delete again (within 1s) -> delete_version prevents stale erase
         assert client.post(f"/links/{link_id}/restore", headers=headers).status_code == 200
-        time.sleep(1.1)
         assert client.delete(f"/links/{link_id}", headers=headers).status_code == 204
         broker.expire_delay_queue()
         msg2_props, msg2_body = broker.queues[settings.trash_erase_queue_name].popleft()
@@ -267,4 +272,59 @@ def test_delete_restore_delete_again_skips_older_message_only_erases_newer(monke
         with SessionLocal() as db:
             assert db.get(Link, link_id) is None
     finally:
+        _cleanup()
+
+
+def test_ac22_live_rabbitmq_short_ttl_erases_only_unrestored_link(monkeypatch):
+    import uuid
+    from conftest import require_rabbitmq
+
+    require_rabbitmq()
+    suffix = uuid.uuid4().hex[:8]
+    delay_q = f"snip.delay.test.{suffix}"
+    erase_q = f"trash.erase.test.{suffix}"
+    dlq_q = f"trash.erase.dlq.test.{suffix}"
+
+    monkeypatch.setattr(settings, "trash_delay_queue_name", delay_q)
+    monkeypatch.setattr(settings, "trash_erase_queue_name", erase_q)
+    monkeypatch.setattr(settings, "trash_erase_dlq_name", dlq_q)
+    monkeypatch.setattr(settings, "trash_delay_ttl_ms", 1000)
+    monkeypatch.setattr(trash_worker_mod, "delete_cached_link", lambda _code: None)
+    monkeypatch.setattr(trash_worker_mod, "_delete_qr_object", lambda _code: None)
+    monkeypatch.setattr(links_router_mod, "cache_link", lambda **_kw: None)
+    trash_queue_mod.close_thread_channel()
+
+    token, link1_id, _ = _seed_link()
+    with SessionLocal() as db:
+        ws_id = db.get(Link, link1_id).workspace_id
+        owner_id = db.get(Link, link1_id).created_by
+        link2 = Link(workspace_id=ws_id, created_by=owner_id, code="keep2", destination_url="https://acme.in/keep2")
+        db.add(link2)
+        db.commit()
+        link2_id = link2.id
+
+    client = TestClient(app)
+    headers = {"Authorization": f"Bearer {token}"}
+    try:
+        assert client.delete(f"/links/{link1_id}", headers=headers).status_code == 204
+        assert client.delete(f"/links/{link2_id}", headers=headers).status_code == 204
+        assert client.post(f"/links/{link2_id}/restore", headers=headers).status_code == 200
+
+        # Wait for 1s short TTL in RabbitMQ to dead-letter snip.delay -> trash.erase
+        time.sleep(1.8)
+        consume_trash_erase(once=True)
+
+        with SessionLocal() as db:
+            assert db.get(Link, link1_id) is None
+            restored = db.get(Link, link2_id)
+            assert restored is not None and restored.deleted_at is None
+    finally:
+        trash_queue_mod.close_thread_channel()
+        conn = pika.Connection(pika.URLParameters(settings.rabbitmq_url))
+        try:
+            ch = conn.channel()
+            for q in (delay_q, erase_q, dlq_q):
+                ch.queue_delete(queue=q)
+        finally:
+            conn.close()
         _cleanup()

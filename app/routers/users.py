@@ -5,15 +5,14 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from .. import tokens
-from ..auth_helpers import to_out
+from ..auth_helpers import mint_invite_email, to_out
 from ..config import settings
 from ..database import get_db, paginate
 from ..deps import get_active_user, require_admin_or_coordinator
-from ..email import build_invite_link_email, build_reset_link_email, build_temp_password_email
+from ..email import build_invite_link_email, build_reset_link_email
 from ..email_worker import dispatch_email_event, enqueue_email
 from ..models import Tenant, User
 from ..schemas import DisableIn, PageOut, Role, UserCreateIn, UserOut, UserWithTempPasswordOut
-from ..security import generate_temp_password, hash_password
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -100,20 +99,19 @@ def start_invite(
     include_link: bool = True,
 ) -> UserWithTempPasswordOut:
     tenant = tenant or db.get(Tenant, actor.tenant_id)
-    temp = generate_temp_password()
-    target.password_hash = hash_password(temp)
     target.status = "invited"
     db.flush()
 
-    invite_url = None
-    if include_link:
-        raw = tokens.create_link(db, target, "invite_link", minutes=tokens.INVITE_LINK_MINUTES)
-        invite_url = f"{settings.base_url.rstrip('/')}/auth/invite/accept?token={raw}"
-
+    target_email = target.email
+    subject, body, temp = mint_invite_email(
+        db,
+        target,
+        actor.name,
+        tenant.name,
+        include_temp_password=True,
+        include_link=include_link,
+    )
     out = to_out(target)
-    target_email, target_name = target.email, target.name
-    actor_name, tenant_name = actor.name, tenant.name
-    subject, body = build_temp_password_email(target_name, actor_name, tenant_name, temp, invite_url)
     event, routing_key = enqueue_email(
         db,
         tenant_id=actor.tenant_id,

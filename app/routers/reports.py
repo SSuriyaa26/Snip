@@ -12,7 +12,7 @@ from ..deps import get_active_user, get_current_user
 from ..link_helpers import get_link_and_workspace
 from ..models import Report, User
 from ..report_queue import publish_report_job
-from ..report_storage import read_report
+from ..report_storage import REPORT_MEDIA_TYPES, read_report
 from ..report_worker import run_report_with_retries
 from ..schemas import PageOut, ReportCreateIn, ReportOut
 from ..tokens import as_utc, utc_now
@@ -21,11 +21,6 @@ from .workspaces import get_accessible_workspace
 router = APIRouter(prefix="/reports", tags=["reports"])
 
 _report_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="report-worker")
-
-_MEDIA_TYPES = {
-    "csv": "text/csv; charset=utf-8",
-    "json": "application/json",
-}
 
 
 def _can_access_report(user: User, report: Report) -> bool:
@@ -167,7 +162,7 @@ def download_report(
 
     return Response(
         content=data,
-        media_type=_MEDIA_TYPES.get(report.format, "application/octet-stream"),
+        media_type=REPORT_MEDIA_TYPES.get(report.format, "application/octet-stream"),
         headers={
             "Content-Disposition": f'attachment; filename="snip-report-{report.id}.{report.format}"',
             "Cache-Control": "no-store",

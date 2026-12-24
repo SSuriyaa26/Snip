@@ -47,17 +47,17 @@ _get_channel = _publisher.get_channel
 close_thread_channel = _publisher.close
 
 
-def publish_trash_delay(link_id: int, deleted_at: datetime) -> bool:
+def publish_trash_delay(link_id: int, deleted_at: datetime, delete_version: int | None = None) -> bool:
     """Publish a delayed trash-erase message to snip.delay with publisher confirms."""
     event_id = uuid.uuid4().hex
-    payload = json.dumps(
-        {
-            "event_id": event_id,
-            "link_id": link_id,
-            "deleted_at": as_utc(deleted_at).isoformat(),
-        },
-        separators=(",", ":"),
-    ).encode("utf-8")
+    body: dict[str, object] = {
+        "event_id": event_id,
+        "link_id": link_id,
+        "deleted_at": as_utc(deleted_at).isoformat(),
+    }
+    if delete_version is not None:
+        body["delete_version"] = delete_version
+    payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
     props = pika.BasicProperties(
         content_type="application/json",
         delivery_mode=pika.DeliveryMode.Persistent,

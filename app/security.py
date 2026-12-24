@@ -1,13 +1,13 @@
 
-import re
 import secrets
 import string
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
 import bcrypt
 import jwt
 
 from .config import settings
+from .tokens import utc_now
 
 PERSONAL_DOMAINS = {"gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "icloud.com"}
 ALLOWED_PERSONAL_EMAILS = {"ssuriyaa26@gmail.com"}
@@ -69,7 +69,7 @@ def create_token(
     token_type: str = "access",
     minutes: int = settings.token_minutes,
 ) -> str:
-    exp = datetime.now(timezone.utc) + timedelta(minutes=minutes)
+    exp = utc_now() + timedelta(minutes=minutes)
     payload = {"sub": str(user_id), "type": token_type, "exp": exp}
     return jwt.encode(payload, settings.secret_key, algorithm=settings.jwt_algorithm)
 

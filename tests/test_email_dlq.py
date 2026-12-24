@@ -215,7 +215,13 @@ def test_invite_email_retries_10s_1m_10m_fails_to_dlq_and_retry_delivers_once(mo
             json={"name": "Meena S", "email": "meena@acme.in", "role": "member"},
         )
         assert resp.status_code == 201
+        initial_temp_password = resp.json()["temporary_password"]
         assert len(broker.queues[settings.email_queue_name]) == 1
+
+        # Secret invite body must never be persisted in Postgres, even while queued/retrying/failed
+        with SessionLocal() as db:
+            queued_row = db.query(EmailDelivery).filter(EmailDelivery.recipient_email == "meena@acme.in").one()
+            assert queued_row.payload_json is None
 
         # Attempt 1 fails -> routed to email.retry.10s
         m1, p1, b1 = ch.pop_deliver(settings.email_queue_name)
@@ -228,7 +234,11 @@ def test_invite_email_retries_10s_1m_10m_fails_to_dlq_and_retry_delivers_once(mo
             assert row.status == "retrying"
             assert row.attempts == 1
             assert row.last_smtp_response == "Connection refused"
+            assert row.payload_json is None
             assert 5 <= (row.next_retry_at.replace(tzinfo=None) - row.created_at.replace(tzinfo=None)).total_seconds() <= 20
+
+        # Cannot manually Retry while already retrying in the backoff queues
+        assert client.post(f"/emails/{email_id}/retry", headers=headers).status_code == 409
 
         # Simulate 10s TTL expiry returning message to email.send -> Attempt 2 -> email.retry.1m
         broker.queues[settings.email_queue_name].append(broker.queues["email.retry.10s"].popleft())
@@ -266,6 +276,7 @@ def test_invite_email_retries_10s_1m_10m_fails_to_dlq_and_retry_delivers_once(mo
         mailpit_running = True
         retry_resp = client.post(f"/emails/{email_id}/retry", headers=headers)
         assert retry_resp.status_code == 200
+        assert retry_resp.json()["attempts"] == 0
         assert len(broker.queues[settings.email_dlq_name]) == 0
         assert len(broker.queues[settings.email_queue_name]) == 1
 
@@ -273,6 +284,10 @@ def test_invite_email_retries_10s_1m_10m_fails_to_dlq_and_retry_delivers_once(mo
         assert handle_email_delivery(ch, m5, p5, b5) == "sent"
         assert len(sent_emails) == 1
         assert sent_emails[0]["to"] == "meena@acme.in"
+        # Retry re-mints fresh credentials instead of replaying the old stored secret
+        assert initial_temp_password not in sent_emails[0]["body"]
+        assert "Temporary password:" in sent_emails[0]["body"]
+        assert "/auth/invite/accept?token=" in sent_emails[0]["body"]
 
         # Duplicate Retry click returns 409 and duplicate queue delivery sends nothing
         assert client.post(f"/emails/{email_id}/retry", headers=headers).status_code == 409
@@ -283,6 +298,9 @@ def test_invite_email_retries_10s_1m_10m_fails_to_dlq_and_retry_delivers_once(mo
         assert final_log["failed_count"] == 0
         assert final_log["sent_24h"] == 1
         assert final_log["items"][0]["status"] == "sent"
+        with SessionLocal() as db:
+            sent_row = db.get(EmailDelivery, email_id)
+            assert sent_row.payload_json is None
     finally:
         _cleanup()
 
@@ -325,6 +343,7 @@ def test_550_mailbox_unavailable_goes_straight_to_email_dlq(monkeypatch):
             assert row.attempts == 1
             assert row.max_attempts == 1
             assert "550" in row.last_smtp_response
+            assert row.payload_json is None
     finally:
         _cleanup()
 
@@ -408,5 +427,8 @@ def test_500_digests_queued_then_otp_delivered_first(monkeypatch):
         assert delivered_order[0][0] == "priya@acme.in"
         assert "is your Snip code" in delivered_order[0][1]
         assert all(to.startswith("digest-") for to, _ in delivered_order[1:])
+        with SessionLocal() as db:
+            otp_row = db.query(EmailDelivery).filter(EmailDelivery.template == "otp").one()
+            assert otp_row.payload_json is None
     finally:
         _cleanup()

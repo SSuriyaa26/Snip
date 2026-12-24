@@ -2,11 +2,12 @@ from fastapi import BackgroundTasks, HTTPException, status
 from sqlalchemy.orm import Session
 
 from . import tokens
-from .email import build_otp_email
+from .config import settings
+from .email import build_invite_link_email, build_otp_email, build_temp_password_email
 from .email_worker import dispatch_email_event, enqueue_email
 from .models import User
 from .schemas import ResetLinkIn, TokenOut, UserOut
-from .security import create_token, hash_password, password_problems
+from .security import create_token, generate_temp_password, hash_password, password_problems
 
 GENERIC_CODE_SENT = {"message": "If that account exists, a code has been sent."}
 
@@ -125,6 +126,32 @@ def apply_new_password(db: Session, user: User, new_password: str) -> None:
     if user.status == "invited":
         tokens.revoke_live(db, user, "invite_link")
         user.status = "active"
+
+
+def mint_invite_email(
+    db: Session,
+    target: User,
+    inviter_name: str,
+    workspace_name: str,
+    *,
+    include_temp_password: bool = True,
+    include_link: bool = True,
+) -> tuple[str, str, str | None]:
+    """Mint fresh invite credentials/link on target and return (subject, body, temp_password)."""
+    invite_url = None
+    if include_link:
+        raw = tokens.create_link(db, target, "invite_link", minutes=tokens.INVITE_LINK_MINUTES)
+        invite_url = f"{settings.base_url.rstrip('/')}/auth/invite/accept?token={raw}"
+
+    if include_temp_password:
+        temp = generate_temp_password()
+        target.password_hash = hash_password(temp)
+        subject, body = build_temp_password_email(target.name, inviter_name, workspace_name, temp, invite_url)
+        return subject, body, temp
+
+    assert invite_url is not None
+    subject, body = build_invite_link_email(target.name, inviter_name, workspace_name, invite_url)
+    return subject, body, None
 
 
 def raise_link_error(status_code: int, reason: str, message: str, action: str) -> None:

@@ -64,7 +64,7 @@ def _flush_batch(channel, batch: list[tuple[int, dict]]) -> int:
         logger.warning("Batch insert hit IntegrityError; falling back to per-row insert")
 
     inserted = 0
-    for tag, row in batch:
+    for idx, (tag, row) in enumerate(batch):
         try:
             with SessionLocal() as db:
                 res = db.execute(insert_ignore_stmt(db.get_bind().dialect.name, Click, [row], ["event_id"]))
@@ -72,9 +72,16 @@ def _flush_batch(channel, batch: list[tuple[int, dict]]) -> int:
             channel.basic_ack(delivery_tag=tag)
             inserted += max(res.rowcount or 0, 0)
         except OperationalError as exc:
-            logger.warning("Transient DB error persisting click (delivery_tag=%s); requeueing: %s", tag, exc)
+            logger.warning(
+                "Transient DB error persisting click (delivery_tag=%s); requeueing remaining %s: %s",
+                tag,
+                len(batch) - idx,
+                exc,
+            )
             time.sleep(_DB_RETRY_SLEEP_SECONDS)
-            channel.basic_nack(delivery_tag=tag, requeue=True)
+            for rem_tag, _ in batch[idx:]:
+                channel.basic_nack(delivery_tag=rem_tag, requeue=True)
+            break
         except IntegrityError as exc:
             logger.warning("Dead-lettering invalid click message (delivery_tag=%s): %s", tag, exc)
             channel.basic_nack(delivery_tag=tag, requeue=False)
@@ -117,6 +124,7 @@ def consume_clicks(*, once: bool = False) -> None:
         once=once,
         pika_module=pika,
         on_idle_or_stop=_on_idle_or_stop,
+        connection_name="snip-click-writer",
     )
 
 

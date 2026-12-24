@@ -1,14 +1,17 @@
 import json
+import logging
 import uuid
 from datetime import datetime
 
 import pika
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from .config import settings
 from .database import SessionLocal
 from .models import Click
 from .rabbit import RabbitPublisher
+
+logger = logging.getLogger(__name__)
 
 
 def declare_clicks_queues(channel) -> None:
@@ -30,7 +33,7 @@ _get_channel = _publisher.get_channel
 close_thread_channel = _publisher.close
 
 
-def _persist_click_fallback(
+def persist_click_fallback(
     *,
     event_id: str,
     link_id: int,
@@ -38,12 +41,16 @@ def _persist_click_fallback(
     referrer: str | None,
     ip_hash: str,
 ) -> None:
-    with SessionLocal() as db:
-        db.add(Click(event_id=event_id, link_id=link_id, timestamp=timestamp, referrer=referrer, ip_hash=ip_hash))
-        try:
-            db.commit()
-        except IntegrityError:
-            db.rollback()
+    """Best-effort direct DB click write used when RabbitMQ publish fails."""
+    try:
+        with SessionLocal() as db:
+            db.add(Click(event_id=event_id, link_id=link_id, timestamp=timestamp, referrer=referrer, ip_hash=ip_hash))
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+    except OperationalError as exc:
+        logger.warning("Click fallback DB write failed for link %s: %s", link_id, exc)
 
 
 def publish_click(
@@ -79,7 +86,7 @@ def publish_click(
         item_label=eid,
         channel_getter=lambda: _get_channel(),
         wait_for_confirm=False,
-        on_async_fail=lambda: _persist_click_fallback(
+        on_async_fail=lambda: persist_click_fallback(
             event_id=eid,
             link_id=link_id,
             timestamp=timestamp,

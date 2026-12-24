@@ -45,12 +45,50 @@ def declare_retry_queues(
         )
 
 
+def publish_retry_message(
+    channel,
+    method,
+    props,
+    body: bytes,
+    *,
+    routing_key: str,
+    next_attempt: int,
+    message_id: str | None = None,
+    priority: int | None = None,
+) -> None:
+    """Republish a failed message to a TTL retry queue with incremented x-attempt and ack the original."""
+    next_headers = dict(getattr(props, "headers", None) or {})
+    next_headers["x-attempt"] = next_attempt
+    prop_kwargs = {
+        "content_type": "application/json",
+        "delivery_mode": pika.DeliveryMode.Persistent,
+        "message_id": message_id,
+        "headers": next_headers,
+    }
+    if priority is not None:
+        prop_kwargs["priority"] = priority
+    channel.basic_publish(
+        exchange="",
+        routing_key=routing_key,
+        body=body,
+        properties=pika.BasicProperties(**prop_kwargs),
+        mandatory=True,
+    )
+    channel.basic_ack(delivery_tag=method.delivery_tag)
+
+
 class RabbitPublisher:
     """Thread-safe persistent RabbitMQ publisher with publisher confirms."""
 
-    def __init__(self, declare_fn: Callable[[object], None], label: str) -> None:
+    def __init__(
+        self,
+        declare_fn: Callable[[object], None],
+        label: str,
+        connection_name: str | None = None,
+    ) -> None:
         self._declare_fn = declare_fn
         self._label = label
+        self._connection_name = connection_name or f"snip-{label.replace(' ', '-')}-publisher"
         self._conn_lock = threading.Lock()
         self._confirm_lock = threading.Lock()
         self._conn: pika.Connection | None = None
@@ -99,6 +137,7 @@ class RabbitPublisher:
             self.fail_pending()
             params = pika.URLParameters(settings.rabbitmq_url)
             params.socket_timeout = 2
+            params.client_properties = {"connection_name": self._connection_name}
             self._conn = pika.Connection(params, timeout=2)
             self._channel = self._conn.channel()
             self._declare_fn(self._channel)
@@ -170,6 +209,7 @@ def run_consumer(
     once: bool = False,
     pika_module=pika,
     on_idle_or_stop: Callable[[object, bool], None] | None = None,
+    connection_name: str | None = None,
 ) -> None:
     """Run a resilient RabbitMQ consumer loop with graceful shutdown and --once drain."""
     init_db()
@@ -186,6 +226,7 @@ def run_consumer(
         conn = None
         try:
             params = pika_module.URLParameters(settings.rabbitmq_url)
+            params.client_properties = {"connection_name": connection_name or f"snip-{queue_name}-worker"}
             conn = pika_module.BlockingConnection(params)
             ch = conn.channel()
             declare_fn(ch)

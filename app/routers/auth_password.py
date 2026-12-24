@@ -50,15 +50,15 @@ def reset_password(data: ResetIn, db: Session = Depends(get_db)):
     check_passwords_match(data.new_password, data.confirm_password)
 
     user = active_user(db, data.email)
-    if user:
-        validate_password(data.new_password, user.name, user.email)
-
     ok = bool(user and tokens.verify_otp(db, user, "reset_otp", data.code.strip()))
-    if ok:
-        apply_new_password(db, user, data.new_password)
-    db.commit()
     if not ok:
+        db.commit()
         raise HTTPException(400, "Code is incorrect or expired")
+
+    # Check password rules only after OTP succeeds so callers cannot probe which emails exist.
+    validate_password(data.new_password, user.name, user.email)
+    apply_new_password(db, user, data.new_password)
+    db.commit()
     return {"message": "Password updated. You can sign in now."}
 
 
