@@ -109,3 +109,69 @@ def test_link_cache_dual_writes_prevent_stale_redirects(monkeypatch):
         db_file = Path(engine.url.database) if engine.url.database else TEST_DB
         if db_file.exists():
             db_file.unlink()
+
+
+def test_t8_7_short_code_case_sensitivity_rule(monkeypatch):
+    """T8.7: Short codes are strictly case-sensitive; wrong-case lookups return 404 and are not cached."""
+    ws_id, token = _seed_admin_and_workspace()
+    headers = {"Authorization": f"Bearer {token}"}
+    cached_writes: list[str] = []
+
+    monkeypatch.setattr(links_mod, "create_qr", lambda _code: b"")
+    monkeypatch.setattr(links_mod, "cache_link_out", lambda out, **_kw: cached_writes.append(out.code))
+    monkeypatch.setattr(links_mod, "cache_link", lambda **kw: cached_writes.append(kw["code"]))
+    monkeypatch.setattr(redirect_mod, "get_cached_link_entry", lambda _code: None)
+    monkeypatch.setattr(redirect_mod, "cache_link", lambda **kw: cached_writes.append(kw["code"]))
+    monkeypatch.setattr(redirect_mod, "check_redirect_rate_limit", lambda *_a, **_kw: None)
+    monkeypatch.setattr(redirect_mod, "publish_click", lambda **_: True)
+
+    client = TestClient(app)
+    try:
+        r_lower = client.post(
+            "/links",
+            headers=headers,
+            json={"workspace_id": ws_id, "name": "diwali-mix", "destination_url": "https://open.spotify.com/playlist/1"},
+        )
+        assert r_lower.status_code == 201
+        lower_id = r_lower.json()["id"]
+
+        # Exact-case duplicate returns 409
+        r_dup = client.post(
+            "/links",
+            headers=headers,
+            json={"workspace_id": ws_id, "name": "diwali-mix", "destination_url": "https://example.com"},
+        )
+        assert r_dup.status_code == 409
+
+        # Exact case redirects with 302; wrong case returns 404 and does not write cache
+        cached_writes.clear()
+        ok = client.get("/diwali-mix", follow_redirects=False)
+        assert ok.status_code == 302
+        assert ok.headers["location"] == "https://open.spotify.com/playlist/1"
+        assert cached_writes == ["diwali-mix"]
+
+        cached_writes.clear()
+        miss = client.get("/DIWALI-MIX", follow_redirects=False)
+        assert miss.status_code == 404
+        assert cached_writes == []
+
+        # Deleting lowercase link yields 410 for /diwali-mix, still 404 for /DIWALI-MIX
+        assert client.delete(f"/links/{lower_id}", headers=headers).status_code == 204
+        assert client.get("/diwali-mix", follow_redirects=False).status_code == 410
+        assert client.get("/DIWALI-MIX", follow_redirects=False).status_code == 404
+
+        # Distinct casing is allowed as a separate code under the case-sensitive rule
+        r_upper = client.post(
+            "/links",
+            headers=headers,
+            json={"workspace_id": ws_id, "name": "DIWALI-MIX", "destination_url": "https://example.com/upper"},
+        )
+        assert r_upper.status_code == 201
+        r_upper_get = client.get("/DIWALI-MIX", follow_redirects=False)
+        assert r_upper_get.status_code == 302
+        assert r_upper_get.headers["location"] == "https://example.com/upper"
+    finally:
+        engine.dispose()
+        db_file = Path(engine.url.database) if engine.url.database else TEST_DB
+        if db_file.exists():
+            db_file.unlink()

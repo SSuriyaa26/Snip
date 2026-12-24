@@ -22,6 +22,7 @@ class User(Base):
     status = Column(String, default="active", nullable=False)
     password_hash = Column(String, nullable=True)
     disabled_reason = Column(String, nullable=True)
+    token_version = Column(Integer, default=0, nullable=False)
 
 
 class AuthToken(Base):
@@ -210,6 +211,7 @@ class IdempotencyRecord(Base):
     scope = Column(String(64), nullable=False)
     key = Column(String(128), nullable=False)
     request_hash = Column(String(64), nullable=False)
-    link_id = Column(Integer, ForeignKey("links.id", ondelete="CASCADE"), nullable=False)
+    link_id = Column(Integer, ForeignKey("links.id", ondelete="CASCADE"), nullable=True)
+    report_id = Column(Integer, ForeignKey("reports.id", ondelete="CASCADE"), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     expires_at = Column(DateTime(timezone=True), nullable=False)

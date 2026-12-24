@@ -1,3 +1,13 @@
+"""Public short-link redirect endpoint.
+
+Short-code case rule (AC8 / T8.7):
+    Short codes are strictly **case-sensitive** (exact match on `links.code` and
+    Redis key `link:{code}`). Auto-generated 7-character Base62 codes treat
+    uppercase and lowercase characters as distinct symbols, so `diwali-mix` and
+    `DIWALI-MIX` are distinct codes; a mismatched-case lookup returns `404`
+    (never `410` or cached).
+"""
+
 import uuid
 
 from fastapi import APIRouter, HTTPException, Request
@@ -49,6 +59,7 @@ def _load_link_from_db(code: str) -> tuple[int, str, bool, int | None, int | Non
 
 @router.get("/{code}")
 def redirect_to_destination(code: str, request: Request):
+    """Redirect an exact-case short code with 302, or return 404 (missing) / 410 (deleted)."""
     cached = get_cached_link_entry(code)
     if cached is not None:
         link_id, destination_url, deleted, rl_link, rl_ip_link = cached

@@ -68,17 +68,25 @@ def create_token(
     user_id: int,
     token_type: str = "access",
     minutes: int = settings.token_minutes,
+    token_version: int = 0,
 ) -> str:
     exp = utc_now() + timedelta(minutes=minutes)
     payload = {"sub": str(user_id), "type": token_type, "exp": exp}
+    if token_type == "access":
+        payload["tv"] = int(token_version)
     return jwt.encode(payload, settings.secret_key, algorithm=settings.jwt_algorithm)
 
 
-def decode_token(token: str, token_type: str = "access") -> int | None:
+def decode_token_claims(token: str, token_type: str = "access") -> tuple[int, int] | None:
     try:
         payload = jwt.decode(token, settings.secret_key, algorithms=[settings.jwt_algorithm])
         if payload.get("type") != token_type:
             return None
-        return int(payload["sub"])
+        return int(payload["sub"]), int(payload.get("tv", 0))
     except (jwt.PyJWTError, KeyError, ValueError):
         return None
+
+
+def decode_token(token: str, token_type: str = "access") -> int | None:
+    claims = decode_token_claims(token, token_type=token_type)
+    return claims[0] if claims is not None else None

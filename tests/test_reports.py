@@ -85,11 +85,13 @@ def _cleanup(monkeypatch_dir: Path | None = None) -> None:
 
 
 class _InMemoryBroker:
-    """Minimal in-memory RabbitMQ broker simulating DLX routing to reports.build.dlq."""
+    """Minimal in-memory RabbitMQ broker simulating quorum DLX + TTL retry queues."""
 
     def __init__(self):
         self.queues: dict[str, deque[tuple[object, bytes]]] = {}
+        self.queue_args: dict[str, dict] = {}
         self.dlx_targets: dict[str, str] = {}
+        self.publish_history: list[str] = []
         self.next_tag = 1
 
     def channel(self):
@@ -105,8 +107,10 @@ class _InMemoryChannel:
     def queue_declare(self, queue: str, durable: bool = True, arguments: dict | None = None, passive: bool = False):
         if not passive and queue not in self.broker.queues:
             self.broker.queues[queue] = deque()
-        if arguments and "x-dead-letter-routing-key" in arguments:
-            self.broker.dlx_targets[queue] = arguments["x-dead-letter-routing-key"]
+        if arguments is not None:
+            self.broker.queue_args[queue] = dict(arguments)
+            if "x-dead-letter-routing-key" in arguments:
+                self.broker.dlx_targets[queue] = arguments["x-dead-letter-routing-key"]
         return SimpleNamespace(method=SimpleNamespace(message_count=len(self.broker.queues.get(queue, ()))))
 
     def confirm_delivery(self, _cb):
@@ -116,7 +120,11 @@ class _InMemoryChannel:
         pass
 
     def basic_publish(self, *, exchange, routing_key, body, properties, mandatory=False, on_publish=None):
-        self.broker.queues.setdefault(routing_key, deque()).append((properties, body))
+        self.broker.publish_history.append(routing_key)
+        args = self.broker.queue_args.get(routing_key, {})
+        # Fast-forward TTL retry queues back to their target queue in unit tests.
+        dest = self.broker.dlx_targets[routing_key] if "x-message-ttl" in args else routing_key
+        self.broker.queues.setdefault(dest, deque()).append((properties, body))
         if on_publish is not None:
             on_publish(1)
 
@@ -338,10 +346,20 @@ def test_report_worker_throws_3_times_marks_failed_and_routes_to_dlq(monkeypatch
         report_id = resp.json()["id"]
         assert len(broker.queues[settings.reports_queue_name]) == 1
 
-        # Consume with worker that throws 3 times
+        # Consume with worker that throws 3 times via TTL retry queues
         consume_reports(once=True)
 
         assert calls == 3
+        assert broker.publish_history == [
+            settings.reports_queue_name,
+            report_queue_mod.report_retry_queue_name(settings.report_retry_delays_seconds[0]),
+            report_queue_mod.report_retry_queue_name(settings.report_retry_delays_seconds[1]),
+        ]
+        assert broker.queue_args[settings.reports_queue_name]["x-queue-type"] == "quorum"
+        assert broker.queue_args[settings.reports_queue_name]["x-delivery-limit"] == 3
+        assert broker.queue_args[settings.reports_queue_name]["x-dead-letter-routing-key"] == settings.reports_dlq_name
+        assert broker.queue_args["reports.build.retry.5s"]["x-message-ttl"] == 5000
+        assert broker.queue_args["reports.build.retry.30s"]["x-message-ttl"] == 30000
         assert len(broker.queues[settings.reports_queue_name]) == 0
         assert len(broker.queues[settings.reports_dlq_name]) == 1
 
@@ -468,5 +486,120 @@ def test_report_download_token_and_tenant_isolation(monkeypatch):
         # Bad download token rejected with 403; unauthenticated without token is 401
         assert client.get(f"/reports/{report_id}/download?token=wrong").status_code == 403
         assert client.get(f"/reports/{report_id}/download").status_code == 401
+    finally:
+        _cleanup()
+
+
+def test_report_worker_reclaims_stale_running_report_and_respects_delivery_count(monkeypatch):
+    _wire_fake_minio(monkeypatch)
+    token, _, _ = _seed_data()
+    headers = {"Authorization": f"Bearer {token}"}
+
+    monkeypatch.setattr(reports_mod, "publish_report_job", lambda _id: True)
+    broker = _InMemoryBroker()
+    pub_ch = broker.channel()
+    report_queue_mod.declare_report_queues(pub_ch)
+
+    client = TestClient(app)
+    try:
+        resp = client.post("/reports", headers=headers)
+        assert resp.status_code == 202
+        report_id = resp.json()["id"]
+
+        # Simulate a crashed worker that left the report stuck in "running" past its lease.
+        stale_started = datetime.now(timezone.utc) - timedelta(seconds=settings.report_running_lease_seconds + 10)
+        with SessionLocal() as db:
+            report = db.get(Report, report_id)
+            report.status = "running"
+            report.started_at = stale_started
+            report.attempts = 2
+            db.commit()
+
+        # Simulate RabbitMQ quorum queue redelivery on the 3rd delivery (x-delivery-count=2, x-attempt=1).
+        monkeypatch.setattr(
+            report_worker_mod,
+            "_build_report_payload",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("crash loop")),
+        )
+        ch = broker.channel()
+        body = json.dumps({"report_id": report_id}).encode()
+        props = report_queue_mod.pika.BasicProperties(headers={"x-attempt": 1, "x-delivery-count": 2})
+        ch.in_flight[99] = (settings.reports_queue_name, props, body)
+
+        outcome = report_worker_mod.handle_report_delivery(ch, SimpleNamespace(delivery_tag=99), props, body)
+        assert outcome == "dead_lettered"
+        assert len(broker.queues[settings.reports_dlq_name]) == 1
+
+        with SessionLocal() as db:
+            report = db.get(Report, report_id)
+            assert report.status == "failed"
+            assert report.attempts == 3
+            assert "crash loop" in report.error
+    finally:
+        _cleanup()
+
+
+def test_post_reports_idempotency_key_replay_conflict_expiry_and_isolation(monkeypatch):
+    from app.models import IdempotencyRecord
+
+    _wire_fake_minio(monkeypatch)
+    published: list[int] = []
+    monkeypatch.setattr(reports_mod, "publish_report_job", lambda rid: (published.append(rid) or True))
+    token, ws_id, link_id = _seed_data()
+
+    with SessionLocal() as db:
+        tenant_id = db.query(Tenant.id).scalar()
+        other_user = User(
+            tenant_id=tenant_id,
+            name="Coord2",
+            email="c2@report.test",
+            role="coordinator",
+            status="active",
+        )
+        db.add(other_user)
+        db.commit()
+        other_token = create_token(other_user.id)
+
+    client = TestClient(app)
+    try:
+        h1 = {"Authorization": f"Bearer {token}", "Idempotency-Key": "rep-key-1"}
+        payload = {"workspace_id": ws_id, "link_id": link_id, "format": "csv"}
+
+        r1 = client.post("/reports", headers=h1, json=payload)
+        r2 = client.post("/reports", headers=h1, json=payload)
+        assert r1.status_code == 202
+        assert r2.status_code == 202
+        assert r1.json()["id"] == r2.json()["id"]
+        assert r2.headers["location"] == f"/reports/{r1.json()['id']}"
+        assert published == [r1.json()["id"]]
+
+        with SessionLocal() as db:
+            assert db.query(Report).count() == 1
+
+        # Same key with different payload -> 422
+        r_diff = client.post("/reports", headers=h1, json={"workspace_id": ws_id, "link_id": link_id, "format": "json"})
+        assert r_diff.status_code == 422
+
+        # Different user with same key -> isolated, creates separate report
+        h2 = {"Authorization": f"Bearer {other_token}", "Idempotency-Key": "rep-key-1"}
+        r_other = client.post("/reports", headers=h2, json=payload)
+        assert r_other.status_code == 202
+        assert r_other.json()["id"] != r1.json()["id"]
+        assert len(published) == 2
+
+        # After 24h expiry -> treated as new request
+        with SessionLocal() as db:
+            rec = (
+                db.query(IdempotencyRecord)
+                .filter(IdempotencyRecord.key == "rep-key-1", IdempotencyRecord.report_id == r1.json()["id"])
+                .one()
+            )
+            rec.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            db.commit()
+
+        r_new = client.post("/reports", headers=h1, json=payload)
+        assert r_new.status_code == 202
+        assert r_new.json()["id"] != r1.json()["id"]
+        assert len(published) == 3
     finally:
         _cleanup()

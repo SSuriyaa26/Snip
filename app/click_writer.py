@@ -1,7 +1,6 @@
 """RabbitMQ consumer worker that batch-inserts click events into PostgreSQL."""
 
 import argparse
-import hashlib
 import json
 import logging
 import time
@@ -26,11 +25,12 @@ def _parse_click(body: bytes, props=None) -> dict:
     data = json.loads(body)
     if not isinstance(data, dict):
         raise TypeError("Click payload must be a JSON object")
-    event_id = data.get("event_id") or (getattr(props, "message_id", None) if props is not None else None)
+    raw_event_id = data.get("event_id") or (getattr(props, "message_id", None) if props is not None else None)
+    event_id = str(raw_event_id).strip() if raw_event_id is not None else ""
     if not event_id:
-        event_id = hashlib.sha256(body).hexdigest()
+        raise ValueError("missing event_id")
     return {
-        "event_id": str(event_id)[:64],
+        "event_id": event_id[:64],
         "link_id": int(data["link_id"]),
         "timestamp": datetime.fromisoformat(data["timestamp"]),
         "referrer": data.get("referrer"),

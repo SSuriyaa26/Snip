@@ -16,7 +16,7 @@ from app.config import settings
 from app.database import Base, SessionLocal, engine
 from app.main import app
 from app.models import Report, Tenant, User
-from app.report_queue import close_thread_channel, declare_report_queues
+from app.report_queue import close_thread_channel, declare_report_queues, report_retry_queue_name
 from app.report_worker import consume_reports
 from app.security import create_token
 from conftest import require_rabbitmq
@@ -53,6 +53,8 @@ def _purge_report_queues() -> None:
         declare_report_queues(ch)
         ch.queue_purge(queue=settings.reports_queue_name)
         ch.queue_purge(queue=settings.reports_dlq_name)
+        for delay_s in settings.report_retry_delays_seconds:
+            ch.queue_purge(queue=report_retry_queue_name(delay_s))
     finally:
         conn.close()
 

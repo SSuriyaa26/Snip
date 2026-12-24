@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from .config import settings
 from .database import paginate
 from .models import Click, Link, LinkShare, User, Workspace, WorkspaceMember
+from .rls import apply_rls_context
 from .routers.workspaces import get_accessible_workspace
 from .schemas import LinkOut, PageOut
 from .tokens import as_utc, utc_now
@@ -191,6 +192,7 @@ def get_link_for_write(
     link, workspace = get_link_and_workspace(db, user, link_id, allow_deleted=allow_deleted)
     if user.role == "member" and link.created_by != user.id:
         raise HTTPException(403, "You can only modify your own links")
+    apply_rls_context(db, user)
     return link, workspace
 
 

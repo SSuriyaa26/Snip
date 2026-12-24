@@ -27,6 +27,7 @@ function blockedCard(msg){
 export function SignIn(){
   const [sp]=useSearchParams()
   const [email,setEmail]=useState(''),[password,setPassword]=useState(''),[code,setCode]=useState('')
+  const [challengeToken,setChallengeToken]=useState(''),[msg,setMsg]=useState('')
   const [step,setStep]=useState('main'),[err,setErr]=useState(()=>sp.get('error')||''),[busy,setBusy]=useState(false)
 
   useEffect(()=>{
@@ -44,15 +45,40 @@ export function SignIn(){
   }
   async function loginPass(e){
     e.preventDefault();if(!email.trim()||!password)return setErr('Enter your email and password.')
-    setErr('');setBusy(true)
-    try{await api('/auth/login','POST',{username:email.trim(),password},{form:true});home()}
-    catch(ex){setErr(ex.message)}finally{setBusy(false)}
+    setErr('');setMsg('');setBusy(true)
+    try{
+      const r=await api('/auth/login','POST',{username:email.trim(),password},{form:true})
+      setChallengeToken(r.challenge_token)
+      setCode('')
+      setStep('mfa')
+    }catch(ex){setErr(ex.message)}finally{setBusy(false)}
   }
   async function verifyCode(e){
     e.preventDefault();setErr('');setBusy(true)
     try{await api('/auth/login/code/verify','POST',{email:email.trim(),code:code.trim()});home()}
     catch(ex){setErr(ex.message)}finally{setBusy(false)}
   }
+  async function verifyMfa(e){
+    e.preventDefault();setErr('');setMsg('');setBusy(true)
+    try{await api('/auth/login/verify','POST',{challenge_token:challengeToken,code:code.trim()});home()}
+    catch(ex){setErr(ex.message)}finally{setBusy(false)}
+  }
+  async function resendMfa(){
+    setErr('');setMsg('')
+    try{const r=await api('/auth/login/resend','POST',{challenge_token:challengeToken});setMsg(r?.message||'Verification code resent.')}
+    catch(ex){setErr(ex.message)}
+  }
+
+  if(step==='mfa')return <AuthCard title="Check your email" sub={`We sent a 6-digit verification code to ${email.trim()}. It expires in 10 minutes.`}>
+    <form onSubmit={verifyMfa} style={{display:'flex',flexDirection:'column',gap:16}}>
+      <label className="field">6-digit code<input required pattern="\d{6}" inputMode="numeric" value={code} onChange={e=>setCode(e.target.value)} autoFocus/></label>
+      {err&&<p className="error">{err}</p>}
+      {msg&&<span className="sub ok-text">{msg}</span>}
+      <button className="primary" disabled={busy}>{busy?'Verifying…':'Verify and sign in'}</button>
+    </form>
+    <span className="sub">5 attempts &middot; <a href="#resend" onClick={e=>{e.preventDefault();resendMfa()}}>Resend code</a></span>
+    <a href="#back" onClick={e=>{e.preventDefault();setStep('main');setChallengeToken('');setCode('');setErr('');setMsg('')}}>&larr; Back</a>
+  </AuthCard>
 
   if(step==='code')return <AuthCard title="Enter your code" sub="If that email has an account, we’ve sent a code.">
     <form onSubmit={verifyCode} style={{display:'flex',flexDirection:'column',gap:16}}>

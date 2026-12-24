@@ -63,11 +63,12 @@ def ensure_can_sign_in(user: User) -> None:
 
 def issue_session(db: Session, user: User) -> TokenOut:
     user_id = user.id
+    token_version = user.token_version or 0
     must_change = user.status == "invited"
     if db.new or db.dirty or db.deleted:
         db.commit()
     return TokenOut(
-        access_token=create_token(user_id),
+        access_token=create_token(user_id, token_version=token_version),
         must_change_password=must_change,
     )
 
@@ -123,6 +124,7 @@ def validate_password(new_password: str, name: str, email: str) -> None:
 
 def apply_new_password(db: Session, user: User, new_password: str) -> None:
     user.password_hash = hash_password(new_password)
+    user.token_version = (user.token_version or 0) + 1
     if user.status == "invited":
         tokens.revoke_live(db, user, "invite_link")
         user.status = "active"

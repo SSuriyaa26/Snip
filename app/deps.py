@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from .auth_helpers import BLOCKED_SIGNIN_MESSAGES
 from .database import get_db
 from .models import User
-from .security import decode_token
+from .security import decode_token_claims
 
 
 def get_current_user(
@@ -12,14 +12,17 @@ def get_current_user(
 ) -> User:
     scheme, _, token = (authorization or "").partition(" ")
     token = token.strip()
-    user_id = decode_token(token) if scheme.lower() == "bearer" and token else None
-    if user_id is None:
+    claims = decode_token_claims(token) if scheme.lower() == "bearer" and token else None
+    if claims is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token")
+    user_id, token_version = claims
     user = db.get(User, user_id)
     if user is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token")
     if user.status in ("disabled", "invite_revoked"):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, BLOCKED_SIGNIN_MESSAGES[user.status])
+    if (user.token_version or 0) != token_version:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or expired token")
     return user
 
 

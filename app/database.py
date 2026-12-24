@@ -24,6 +24,11 @@ def init_db(target_engine=None) -> None:
     eng = target_engine or engine
     Base.metadata.create_all(bind=eng)
     inspector = inspect(eng)
+    if "users" in inspector.get_table_names():
+        ucols = {col["name"] for col in inspector.get_columns("users")}
+        if "token_version" not in ucols:
+            with eng.begin() as conn:
+                conn.execute(text("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0"))
     if "links" in inspector.get_table_names():
         lcols = {col["name"] for col in inspector.get_columns("links")}
         link_alters = {
@@ -86,6 +91,25 @@ def init_db(target_engine=None) -> None:
             if pj_col is not None and getattr(pj_col.get("type"), "length", None) is not None:
                 with eng.begin() as conn:
                     conn.execute(text("ALTER TABLE email_deliveries ALTER COLUMN payload_json TYPE TEXT"))
+    if "idempotency_records" in inspector.get_table_names():
+        icols = {col["name"]: col for col in inspector.get_columns("idempotency_records")}
+        with eng.begin() as conn:
+            if "report_id" not in icols:
+                if eng.dialect.name == "postgresql":
+                    conn.execute(
+                        text(
+                            "ALTER TABLE idempotency_records "
+                            "ADD COLUMN report_id INTEGER REFERENCES reports(id) ON DELETE CASCADE"
+                        )
+                    )
+                else:
+                    conn.execute(text("ALTER TABLE idempotency_records ADD COLUMN report_id INTEGER"))
+            if eng.dialect.name == "postgresql" and "link_id" in icols and not icols["link_id"].get("nullable", True):
+                conn.execute(text("ALTER TABLE idempotency_records ALTER COLUMN link_id DROP NOT NULL"))
+    if eng.dialect.name == "postgresql":
+        from .rls import ensure_links_rls
+
+        ensure_links_rls(eng)
 
 
 def get_db():

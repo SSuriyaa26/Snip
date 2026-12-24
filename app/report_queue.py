@@ -5,19 +5,32 @@ import json
 import pika
 
 from .config import settings
-from .rabbit import RabbitPublisher
+from .rabbit import RabbitPublisher, declare_retry_queues, retry_queue_name
+
+
+def report_retry_queue_name(delay_seconds: float) -> str:
+    """Return the durable TTL retry queue name for a report retry delay."""
+    return retry_queue_name(settings.reports_queue_name, delay_seconds)
 
 
 def declare_report_queues(channel) -> None:
-    """Declare the durable dead-letter queue and main report build queue."""
+    """Declare the DLQ, quorum report build queue (hard delivery limit), and TTL retry queues."""
     channel.queue_declare(queue=settings.reports_dlq_name, durable=True)
     channel.queue_declare(
         queue=settings.reports_queue_name,
         durable=True,
         arguments={
+            "x-queue-type": "quorum",
+            "x-delivery-limit": settings.report_max_attempts,
             "x-dead-letter-exchange": "",
             "x-dead-letter-routing-key": settings.reports_dlq_name,
         },
+    )
+    declare_retry_queues(
+        channel,
+        prefix=settings.reports_queue_name,
+        target_queue=settings.reports_queue_name,
+        delays=settings.report_retry_delays_seconds,
     )
 
 

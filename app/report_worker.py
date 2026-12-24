@@ -8,15 +8,15 @@ import json
 import logging
 
 import pika
-from sqlalchemy import or_
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from .config import settings
 from .database import SessionLocal
 from .link_helpers import click_counts_by_link, scoped_links_query
 from .models import Link, LinkShare, Report, User, Workspace
-from .rabbit import run_consumer
-from .report_queue import declare_report_queues
+from .rabbit import publish_retry_message, run_consumer
+from .report_queue import declare_report_queues, report_retry_queue_name
 from .report_storage import save_report
 from .tokens import as_utc, utc_now
 
@@ -136,15 +136,26 @@ def generate_report(report_id: int, *, attempt: int | None = None) -> str:
         if creator.status in ("disabled", "invite_revoked"):
             raise PermissionError(f"Report creator {report.created_by} is disabled")
 
-        # Atomically claim the queued report so two workers do not generate it concurrently.
+        # Atomically claim queued reports or reclaim stale "running" leases left by crashed workers.
         now = utc_now()
+        stale_before = now - timedelta(seconds=settings.report_running_lease_seconds)
         claimed = (
             db.query(Report)
-            .filter(Report.id == report_id, Report.status == "queued")
+            .filter(
+                Report.id == report_id,
+                or_(
+                    Report.status == "queued",
+                    and_(
+                        Report.status == "running",
+                        Report.started_at.is_not(None),
+                        Report.started_at <= stale_before,
+                    ),
+                ),
+            )
             .update(
                 {
                     "status": "running",
-                    "started_at": report.started_at if report.started_at is not None else now,
+                    "started_at": now,
                     "attempts": attempt if attempt is not None else (report.attempts + 1),
                 },
                 synchronize_session=False,
@@ -223,8 +234,9 @@ def _parse_report_message(body: bytes, props) -> tuple[int, int]:
     report_id = int(data["report_id"])
     headers = getattr(props, "headers", None) or {}
     raw_attempt = headers.get("x-attempt", data.get("attempt", 1))
-    attempt = max(1, int(raw_attempt))
-    return report_id, attempt
+    header_attempt = max(1, int(raw_attempt))
+    delivery_attempt = max(0, int(headers.get("x-delivery-count", 0))) + 1
+    return report_id, max(header_attempt, delivery_attempt)
 
 
 def handle_report_delivery(
@@ -233,9 +245,11 @@ def handle_report_delivery(
     props,
     body: bytes,
     *,
+    retry_delays: tuple[float, ...] | list[float] | None = None,
     max_attempts: int | None = None,
 ) -> str:
-    """Process one RabbitMQ delivery with up to max_attempts before dead-lettering."""
+    """Process one RabbitMQ delivery with TTL retry backoff and hard DLQ limit."""
+    delays = tuple(retry_delays) if retry_delays is not None else tuple(settings.report_retry_delays_seconds)
     limit = max_attempts or settings.report_max_attempts
     try:
         report_id, attempt = _parse_report_message(body, props)
@@ -250,23 +264,17 @@ def handle_report_delivery(
         return "ready"
     except Exception as exc:
         logger.warning("Report %s attempt %s/%s threw: %s", report_id, attempt, limit, exc)
-        if attempt < limit:
-            next_headers = dict(getattr(props, "headers", None) or {})
-            next_headers["x-attempt"] = attempt + 1
-            retry_props = pika.BasicProperties(
-                content_type="application/json",
-                delivery_mode=pika.DeliveryMode.Persistent,
+        if attempt < limit and (attempt - 1) < len(delays):
+            delay_s = delays[attempt - 1]
+            publish_retry_message(
+                channel,
+                method,
+                props,
+                body,
+                routing_key=report_retry_queue_name(delay_s),
+                next_attempt=attempt + 1,
                 message_id=getattr(props, "message_id", None) or f"report-{report_id}",
-                headers=next_headers,
             )
-            channel.basic_publish(
-                exchange="",
-                routing_key=settings.reports_queue_name,
-                body=body,
-                properties=retry_props,
-                mandatory=True,
-            )
-            channel.basic_ack(delivery_tag=method.delivery_tag)
             return "retried"
 
         _mark_report_failed(report_id, exc, attempt=attempt)

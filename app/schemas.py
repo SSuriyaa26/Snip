@@ -28,6 +28,22 @@ class TokenOut(BaseModel):
     must_change_password: bool
 
 
+class LoginChallengeOut(BaseModel):
+    mfa_required: bool = True
+    challenge_token: str
+    email: str
+    message: str = "Verification code sent to your email."
+
+
+class LoginVerifyIn(BaseModel):
+    challenge_token: str
+    code: str
+
+
+class ChallengeIn(BaseModel):
+    challenge_token: str
+
+
 class SetPasswordIn(BaseModel):
     new_password: str
     confirm_password: str

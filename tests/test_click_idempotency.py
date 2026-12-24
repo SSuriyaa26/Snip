@@ -208,30 +208,38 @@ def test_consume_clicks_replay_5000_messages_end_to_end(monkeypatch):
         _cleanup_db()
 
 
-def test_intrabatch_duplicates_legacy_payload_and_fk_fallback(monkeypatch):
+def test_intrabatch_duplicates_missing_event_id_and_fk_fallback(monkeypatch):
+    import pytest
+
     link_id, _ = _seed_link()
     try:
         ts = datetime(2026, 12, 23, 4, 0, 0, tzinfo=timezone.utc).isoformat()
         ch = _FakeChannel()
-        ch.delivered_tags = [1, 2, 3, 4]
+        ch.delivered_tags = [1, 2]
 
         # Tags 1 & 2 share the same event_id (intra-batch duplicate).
-        # Tags 3 & 4 are legacy payloads without event_id (identical body -> same hash).
         dup_event_id = uuid.uuid4().hex
-        legacy_body = json.dumps(
-            {"link_id": link_id, "timestamp": ts, "referrer": None, "ip_hash": "b" * 64},
-            separators=(",", ":"),
-        ).encode()
         batch = [
             (1, _parse_click(json.dumps({"event_id": dup_event_id, "link_id": link_id, "timestamp": ts, "ip_hash": "a" * 64}).encode())),
             (2, _parse_click(json.dumps({"event_id": dup_event_id, "link_id": link_id, "timestamp": ts, "ip_hash": "a" * 64}).encode())),
-            (3, _parse_click(legacy_body)),
-            (4, _parse_click(legacy_body)),
         ]
         inserted = _flush_batch(ch, batch)
-        assert inserted == 2
-        assert ch.acked == {1, 2, 3, 4}
-        assert _table_row_counts()["clicks"] == 2
+        assert inserted == 1
+        assert ch.acked == {1, 2}
+        assert _table_row_counts()["clicks"] == 1
+
+        # T16.4: Message with no event_id (neither in payload nor message_id) is rejected to DLQ, never processed.
+        missing_body = json.dumps(
+            {"link_id": link_id, "timestamp": ts, "referrer": None, "ip_hash": "b" * 64},
+            separators=(",", ":"),
+        ).encode()
+        with pytest.raises(ValueError, match="missing event_id"):
+            _parse_click(missing_body, SimpleNamespace(message_id=None))
+
+        with pytest.raises(ValueError, match="missing event_id"):
+            _parse_click(
+                json.dumps({"event_id": "   ", "link_id": link_id, "timestamp": ts, "ip_hash": "b" * 64}).encode()
+            )
 
         # Force FK enforcement on SQLite to test IntegrityError per-row fallback path
         from sqlalchemy.exc import IntegrityError
@@ -267,7 +275,37 @@ def test_intrabatch_duplicates_legacy_payload_and_fk_fallback(monkeypatch):
         assert inserted_mixed == 1
         assert ch_fk.acked == {10, 12}
         assert ch_fk.nacked == {11}
-        assert _table_row_counts()["clicks"] == 3
+        assert _table_row_counts()["clicks"] == 2
+    finally:
+        _cleanup_db()
+
+
+def test_consume_clicks_dead_letters_missing_event_id(monkeypatch):
+    link_id, _ = _seed_link()
+    try:
+        ts = datetime(2026, 12, 23, 4, 0, 0, tzinfo=timezone.utc).isoformat()
+        missing_body = json.dumps(
+            {"link_id": link_id, "timestamp": ts, "referrer": None, "ip_hash": "b" * 64},
+            separators=(",", ":"),
+        ).encode()
+        ch = _FakeChannel([(SimpleNamespace(delivery_tag=1), SimpleNamespace(message_id=None), missing_body)])
+
+        class _FakeConn:
+            is_closed = False
+
+            def channel(self):
+                return ch
+
+            def close(self):
+                self.is_closed = True
+
+        monkeypatch.setattr(click_writer_mod.pika, "BlockingConnection", lambda _params: _FakeConn())
+        consume_clicks(once=True)
+
+        assert ch.nacked == {1}
+        assert ch.last_nack == (1, False, False)
+        assert not ch.acked
+        assert _table_row_counts()["clicks"] == 0
     finally:
         _cleanup_db()
 

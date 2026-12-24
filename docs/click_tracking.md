@@ -24,16 +24,21 @@ Defined in [`app/models.py`](../app/models.py):
 
 Implemented in [`app/routers/redirect.py`](../app/routers/redirect.py):
 
-1. Looks up `Link` by `code` (`404` if missing, `410` if soft-deleted).
-2. Inserts one `Click` row and calls `db.commit()`.
-3. Returns `302 RedirectResponse` with `Cache-Control: no-store`.
+1. Looks up `Link` by exact-case `code` (`404` if missing and not cached, `410` if soft-deleted) using Redis cache-aside (`link:{code}`) with PostgreSQL fallback.
+2. Enforces multi-layer Redis Lua sliding-window rate limits (`429` with `Retry-After`).
+3. Publishes a click event (with unique `event_id`) to RabbitMQ `clicks.write` (falling back to best-effort DB insert when the broker is unavailable). `app/click_writer.py` dead-letters messages missing `event_id` directly to `clicks.dlq`.
+4. Returns `302 RedirectResponse` with `Cache-Control: no-store`.
+
+**Short-Code Case Rule (AC8 / T8.7):**
+- Short codes are **strictly case-sensitive** (exact match on `links.code` and Redis key `link:{code}`).
+- Why: Auto-generated 7-character codes use Base62 (`0-9a-zA-Z`), where uppercase and lowercase letters are distinct symbols. Treating lookups as case-insensitive would create collisions (`aB12cD3` vs `ab12cd3`) and break 1:1 cache-key mapping.
+- Expected behavior:
+  - `GET /diwali-mix` → `302` to destination (`410` if in Trash).
+  - `GET /DIWALI-MIX` → `404` (not cached, not `410`).
+  - `POST /links` with `name="DIWALI-MIX"` succeeds (`201`) even if `diwali-mix` exists; duplicate exact-case `name="diwali-mix"` returns `409`.
 
 **Why `Cache-Control: no-store`?**
 - Prevents browsers from caching the `302` locally so repeat visits still hit the server and get counted.
-
-**Why synchronous insert?**
-- Guarantees a strict 1:1 invariant between a `302` response and a committed row in `clicks`: any query run immediately after a `302` arrives sees the row, and no click is dropped by a process exit before a background task runs.
-- **Scaling trade-off:** Synchronous 1-row `COMMIT`s limit sustained throughput (a single DB commit round-trip per redirect). When scaling to 1,000+ clicks/sec, move click writes to a durable queue (e.g., Redis Streams + batch worker) and cache `code -> destination_url`.
 
 ---
 

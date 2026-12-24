@@ -19,7 +19,9 @@ class Settings(BaseSettings):
     report_ttl_days: int = 7
     reports_queue_name: str = "reports.build"
     reports_dlq_name: str = "reports.build.dlq"
+    report_retry_delays_seconds: tuple[int, ...] = (5, 30)
     report_max_attempts: int = 3
+    report_running_lease_seconds: int = 300
 
     share_events_queue_name: str = "links.shared"
     share_events_dlq_name: str = "links.shared.dlq"
